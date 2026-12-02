@@ -543,10 +543,15 @@ PYNGINX
     mkdir -p /etc/systemd/system/dropbear.service.d
     cat >/etc/systemd/system/dropbear.service.d/override.conf <<'EOF'
 [Service]
-Environment=DROPBEAR_PORT=143
-Environment=DROPBEAR_EXTRA_ARGS=-p 109 -r /etc/dropbear/dropbear_rsa_host_key
+Type=simple
+Environment="DROPBEAR_PORT=143"
+Environment="DROPBEAR_EXTRA_ARGS=-p 109 -r /etc/dropbear/dropbear_rsa_host_key"
 ExecStart=
 ExecStart=/usr/sbin/dropbear -E -F -r /etc/dropbear/dropbear_rsa_host_key -p 143 -p 109
+ExecStop=
+ExecReload=
+Restart=on-failure
+RestartSec=2
 EOF
 
     if [[ -f /etc/default/dropbear ]]; then

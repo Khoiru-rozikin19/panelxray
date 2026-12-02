@@ -1765,10 +1765,15 @@ ensure_dropbear_port_override() {
     mkdir -p /etc/systemd/system/dropbear.service.d
     cat >/etc/systemd/system/dropbear.service.d/override.conf <<EOF
 [Service]
-Environment=DROPBEAR_PORT=143
-Environment=DROPBEAR_EXTRA_ARGS=-p 109 -r /etc/dropbear/dropbear_rsa_host_key ${banner_arg}
+Type=simple
+Environment="DROPBEAR_PORT=143"
+Environment="DROPBEAR_EXTRA_ARGS=-p 109 -r /etc/dropbear/dropbear_rsa_host_key${banner_arg:+ ${banner_arg}}"
 ExecStart=
-ExecStart=/usr/sbin/dropbear -E -F -r /etc/dropbear/dropbear_rsa_host_key ${banner_arg} -p 143 -p 109
+ExecStart=/usr/sbin/dropbear -E -F -r /etc/dropbear/dropbear_rsa_host_key${banner_arg:+ ${banner_arg}} -p 143 -p 109
+ExecStop=
+ExecReload=
+Restart=on-failure
+RestartSec=2
 EOF
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
