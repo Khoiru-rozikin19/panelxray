@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 PanelXray Site Control Engine (CLI & Web-ready JSON backend)
-- Real-time client IP + user + visited domain monitoring from Xray access.log
+- Real-time client IP + user + visited domain monitoring from Xray access.log + error.log (sniffed domain correlation)
 - Manual domain blocking (global or per-user) via Xray routing rules
 - Surgical comment-preserving edits for /etc/xray/config.json (keeps #vmess/#vless/### markers intact)
 """
 
 import argparse
+import bisect
 import collections
 import datetime
 import ipaddress
@@ -22,6 +23,7 @@ import time
 
 XRAY_CONFIG = os.environ.get("SITE_CONTROL_XRAY_CONFIG", "/etc/xray/config.json")
 ACCESS_LOG = os.environ.get("SITE_CONTROL_ACCESS_LOG", "/var/log/xray/access.log")
+ERROR_LOG = os.environ.get("SITE_CONTROL_ERROR_LOG", "/var/log/xray/error.log")
 STATE_DIR = os.environ.get("SITE_CONTROL_STATE_DIR", "/etc/kyt/site-control")
 BLOCKLIST_FILE = os.path.join(STATE_DIR, "blocklist.json")
 LOGROTATE_FILE = os.environ.get("SITE_CONTROL_LOGROTATE_FILE", "/etc/logrotate.d/xray-site-control")
@@ -39,7 +41,6 @@ C_GREEN = "\033[92m"
 C_RED = "\033[91m"
 C_YELLOW = "\033[93m"
 C_WHITE = "\033[97m"
-C_MAGENTA = "\033[95m"
 
 
 def use_color() -> bool:
@@ -54,6 +55,14 @@ def col(code: str, text: str) -> str:
 
 def now_iso() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def is_ip_addr(host: str) -> bool:
+    try:
+        ipaddress.ip_address((host or "").strip("[]"))
+        return True
+    except ValueError:
+        return False
 
 
 def strip_hash_comments(text: str) -> str:
@@ -78,7 +87,6 @@ def find_matching_delim(text: str, start_idx: int, open_ch: str, close_ch: str) 
     while i < n:
         ch = text[i]
         if not in_str and line_start:
-            # Skip whitespace to check if line starts with '#'
             j = i
             while j < n and text[j] in (" ", "\t", "\r"):
                 j += 1
@@ -112,12 +120,11 @@ def find_matching_delim(text: str, start_idx: int, open_ch: str, close_ch: str) 
 
 
 def find_key_value_span(text: str, key: str, start: int = 0, end: int = -1):
-    """Find `"key": <val>` inside text[start:end] at top-level or nested, returning (key_pos, val_start, val_end)."""
+    """Find `"key": <val>` inside text[start:end], returning (key_pos, val_start, val_end)."""
     if end == -1:
         end = len(text)
     pattern = re.compile(rf'"{re.escape(key)}"\s*:\s*')
     for m in pattern.finditer(text, start, end):
-        # Ensure match isn't inside a # comment line
         line_begin = text.rfind("\n", 0, m.start()) + 1
         if text[line_begin:m.start()].lstrip().startswith("#"):
             continue
@@ -181,6 +188,23 @@ def detect_eol(text: str) -> str:
     return "\r\n" if "\r\n" in text else "\n"
 
 
+def ensure_info_loglevel_in_config_text(text: str):
+    """Surgically set log.loglevel to 'info' so Xray records sniffed domains in error.log."""
+    span = find_key_value_span(text, "log")
+    if not span:
+        return text, False
+    _, l_start, l_end = span
+    log_block = text[l_start:l_end + 1]
+    m = re.search(r'("loglevel"\s*:\s*")([^"]*)(")', log_block)
+    if m:
+        cur = m.group(2).strip().lower()
+        if cur in ("info", "debug"):
+            return text, False
+        new_block = log_block[:m.start()] + m.group(1) + "info" + m.group(3) + log_block[m.end():]
+        return text[:l_start] + new_block + text[l_end + 1:], True
+    return text, False
+
+
 def ensure_sniffing_in_config_text(text: str):
     """Surgically enable sniffing (http, tls, quic) on all non-api inbounds while preserving all # comments."""
     span = find_key_value_span(text, "inbounds")
@@ -195,15 +219,11 @@ def ensure_sniffing_in_config_text(text: str):
 
     for obj_start, obj_end in iter_array_objects(text, arr_start, arr_end):
         obj_text = text[obj_start:obj_end + 1]
-        # Skip API / dokodemo-door inbound
         if re.search(r'"protocol"\s*:\s*"dokodemo-door"', obj_text) or re.search(r'"tag"\s*:\s*"api"', obj_text):
             continue
         if re.search(r'"sniffing"\s*:', obj_text):
             already_count += 1
             continue
-        # Insert sniffing block cleanly before closing brace of this inbound object
-        # Find last non-whitespace char before obj_end (skipping trailing comments if any)
-        ins_pos = obj_end
         before = text[obj_start:obj_end].rstrip()
         comma_pos = obj_start + len(before)
         sniff_snippet = (
@@ -261,7 +281,6 @@ def sync_blocklist_to_config_text(text: str, entries: list) -> str:
     """Surgically update managed manual block rules inside routing.rules without touching any # user markers."""
     eol = detect_eol(text)
 
-    # First strip any existing managed block cleanly
     marker_re = re.compile(
         r'[ \t]*' + re.escape(BEGIN_MARKER) + r'[\s\S]*?' + re.escape(END_MARKER) + r'[ \t]*\r?\n?',
         re.MULTILINE
@@ -282,7 +301,6 @@ def sync_blocklist_to_config_text(text: str, entries: list) -> str:
         raise RuntimeError("Bagian 'routing.rules' tidak ditemukan di config.json")
     _, arr_start, arr_end = rules_span
 
-    # Decide insertion point: right after the first rule if it's the api inbound rule; else right after '['
     objs = list(iter_array_objects(cleaned, arr_start, arr_end))
     insert_after_first_api = False
     if objs:
@@ -299,13 +317,11 @@ def sync_blocklist_to_config_text(text: str, entries: list) -> str:
 
     if insert_after_first_api:
         _, first_e = objs[0]
-        # Advance past any existing comma & newline right after first rule
         after_first = first_e + 1
         while after_first < arr_end and cleaned[after_first] in (" ", "\t", "\r", "\n"):
             after_first += 1
         has_more_rules = (after_first < arr_end and cleaned[after_first] == ",")
         if has_more_rules:
-            # Skip comma and trailing spaces/newline
             comma_pos = after_first
             ins_pos = comma_pos + 1
             if ins_pos < len(cleaned) and cleaned[ins_pos:ins_pos + 2] == "\r\n":
@@ -320,7 +336,6 @@ def sync_blocklist_to_config_text(text: str, entries: list) -> str:
             )
             return cleaned[:ins_pos] + managed_block + cleaned[ins_pos:]
         else:
-            # First api rule was the ONLY rule
             block_body = ("," + eol).join(rendered_rules)
             managed_block = (
                 f",{eol}"
@@ -357,7 +372,6 @@ def find_xray_bin():
 
 
 def apply_xray_config(new_text: str, skip_reload: bool = False):
-    # 1. Validate JSON syntax in Python first
     try:
         validate_json_with_comments(new_text)
     except Exception as exc:
@@ -366,7 +380,6 @@ def apply_xray_config(new_text: str, skip_reload: bool = False):
     cfg_dir = os.path.dirname(os.path.abspath(XRAY_CONFIG))
     os.makedirs(cfg_dir, exist_ok=True)
 
-    # 2. Write temp file and run `xray run -test -config` if binary exists
     fd, tmp_path = tempfile.mkstemp(prefix=".xray-sitecontrol-", suffix=".json", dir=cfg_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
@@ -385,7 +398,6 @@ def apply_xray_config(new_text: str, skip_reload: bool = False):
                 err_msg = (proc.stderr or proc.stdout or "").strip()
                 raise RuntimeError(f"Xray config test gagal:\n{err_msg}")
 
-        # Preserve original mode/ownership if exists
         backup_path = XRAY_CONFIG + ".bak.sitecontrol"
         had_orig = os.path.isfile(XRAY_CONFIG)
         if had_orig:
@@ -466,7 +478,6 @@ def normalize_domain_input(raw: str):
     if not s:
         raise ValueError("Domain tidak boleh kosong.")
 
-    # Explicit Xray prefix support
     for prefix in ("domain:", "full:", "keyword:", "regexp:"):
         if s.lower().startswith(prefix):
             val = s[len(prefix):].strip().lower()
@@ -477,7 +488,6 @@ def normalize_domain_input(raw: str):
             display = val if prefix == "domain:" else f"{prefix}{val}"
             return display, f"{prefix}{val}"
 
-    # Strip URL scheme / path / query / port
     s = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", s)
     s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
     if "@" in s:
@@ -496,7 +506,6 @@ def normalize_domain_input(raw: str):
 
 
 def list_xray_users() -> list:
-    """List registered Xray usernames from /etc/xray/config.json markers and email fields."""
     users = []
     seen = set()
     if not os.path.isfile(XRAY_CONFIG):
@@ -526,10 +535,10 @@ def install_logrotate():
     if not os.path.isdir(logrotate_dir):
         return False
     content = (
-        f"{ACCESS_LOG} /var/log/xray/error.log {{\n"
+        f"{ACCESS_LOG} {ERROR_LOG} {{\n"
         "    daily\n"
         "    rotate 7\n"
-        "    maxsize 30M\n"
+        "    maxsize 20M\n"
         "    missingok\n"
         "    notifempty\n"
         "    compress\n"
@@ -559,12 +568,19 @@ def strip_host_port(token: str):
             if rest.startswith(":"):
                 port = rest[1:]
     elif ":" in t:
-        # Careful with bare IPv6 without brackets
         if t.count(":") == 1:
             host, port = t.rsplit(":", 1)
         else:
             host = t
     return proto, host, port
+
+
+def parse_log_epoch(date_str: str, time_str: str) -> float:
+    try:
+        dt = datetime.datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
+        return dt.timestamp()
+    except Exception:
+        return 0.0
 
 
 ACCESS_RE = re.compile(
@@ -577,8 +593,155 @@ ACCESS_RE = re.compile(
     r"(?:.*?\bemail:\s*(?P<email>\S+))?"
 )
 
+# Xray error.log (loglevel=info) patterns for sniffed domain correlation
+ERR_REQ_RE = re.compile(
+    r"^(?P<date>\d{4}/\d{2}/\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+"
+    r"\[(?:Info|Debug)\]\s+\[(?P<sid>\d+)\]\s+.*?received request for\s+(?P<dest>(?:tcp|udp):\S+)"
+)
+ERR_SNIFF_RE = re.compile(
+    r"^(?P<date>\d{4}/\d{2}/\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+"
+    r"\[(?:Info|Debug)\]\s+\[(?P<sid>\d+)\]\s+app/dispatcher:\s*sniffed domain:\s*(?P<domain>\S+)"
+)
+ERR_DETOUR_RE = re.compile(
+    r"^(?P<date>\d{4}/\d{2}/\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+"
+    r"\[(?:Info|Debug)\]\s+\[(?P<sid>\d+)\]\s+app/dispatcher:\s*taking detour \[(?P<tag>[^\]]+)\] for \[(?P<dest>(?:tcp|udp):[^\]]+)\]"
+)
 
-def parse_access_line(line: str):
+
+class SniffDomainTracker:
+    """
+    Correlates Xray error.log sniffed domains with access.log destination IPs.
+    In Xray-core, TUN/VPN clients often send raw destination IPs to the inbound, so access.log
+    prints the IP before dispatcher sniffing finishes, while error.log (loglevel=info) logs
+    both `received request for tcp:<IP>:<PORT>` and `app/dispatcher: sniffed domain: <DOMAIN>`
+    under the same connection ID `[sid]`.
+    """
+
+    def __init__(self, max_sessions: int = 8000):
+        self.max_sessions = max_sessions
+        # sid -> {"ip": str, "port": str, "domain": str, "ts": float, "blocked": bool}
+        self.sessions = collections.OrderedDict()
+        # (ip, port) -> list of (ts, domain, blocked) sorted by ts
+        self.by_ip_port = collections.defaultdict(list)
+        # ip -> list of (ts, domain, blocked) sorted by ts
+        self.by_ip = collections.defaultdict(list)
+        # fallback latest ip -> (ts, domain)
+        self.latest_by_ip = {}
+
+    def _trim_sessions(self):
+        while len(self.sessions) > self.max_sessions:
+            self.sessions.popitem(last=False)
+
+    def _record_mapping(self, ip: str, port: str, ts: float, domain: str, blocked: bool):
+        if not ip or not domain or is_ip_addr(domain):
+            return
+        for lst in (self.by_ip_port[(ip, port or "")], self.by_ip[ip]):
+            if lst and lst[-1][1] == domain and abs(ts - lst[-1][0]) < 1.0:
+                if blocked and not lst[-1][2]:
+                    lst[-1] = (ts, domain, True)
+            else:
+                lst.append((ts, domain, blocked))
+                if len(lst) > 300:
+                    del lst[:150]
+        self.latest_by_ip[ip] = (ts, domain)
+
+    def feed_line(self, line: str):
+        if "app/dispatcher:" not in line and "received request for" not in line:
+            return
+        m = ERR_REQ_RE.match(line)
+        if m:
+            sid = m.group("sid")
+            _, host, port = strip_host_port(m.group("dest"))
+            ts = parse_log_epoch(m.group("date"), m.group("time"))
+            rec = self.sessions.get(sid) or {"ip": "", "port": "", "domain": "", "ts": ts, "blocked": False}
+            if is_ip_addr(host):
+                rec["ip"] = host
+                rec["port"] = port
+            else:
+                rec["domain"] = host
+            rec["ts"] = ts
+            self.sessions[sid] = rec
+            self.sessions.move_to_end(sid)
+            self._trim_sessions()
+            if rec["ip"] and rec["domain"]:
+                self._record_mapping(rec["ip"], rec["port"], ts, rec["domain"], rec["blocked"])
+            return
+
+        m = ERR_SNIFF_RE.match(line)
+        if m:
+            sid = m.group("sid")
+            domain = m.group("domain").strip().rstrip(".")
+            ts = parse_log_epoch(m.group("date"), m.group("time"))
+            rec = self.sessions.get(sid) or {"ip": "", "port": "", "domain": "", "ts": ts, "blocked": False}
+            rec["domain"] = domain
+            rec["ts"] = ts
+            self.sessions[sid] = rec
+            self.sessions.move_to_end(sid)
+            self._trim_sessions()
+            if rec["ip"] and domain:
+                self._record_mapping(rec["ip"], rec["port"], ts, domain, rec["blocked"])
+            return
+
+        m = ERR_DETOUR_RE.match(line)
+        if m:
+            sid = m.group("sid")
+            tag = m.group("tag").strip().lower()
+            _, host, port = strip_host_port(m.group("dest"))
+            ts = parse_log_epoch(m.group("date"), m.group("time"))
+            blocked = ("blocked" in tag or tag == "block")
+            rec = self.sessions.get(sid)
+            if rec:
+                if not rec["domain"] and host and not is_ip_addr(host):
+                    rec["domain"] = host
+                if blocked:
+                    rec["blocked"] = True
+                if rec["ip"] and rec["domain"]:
+                    self._record_mapping(rec["ip"], rec["port"] or port, ts, rec["domain"], rec["blocked"])
+            return
+
+    def _lookup_nearest(self, entries: list, ts: float, window: float):
+        if not entries:
+            return None
+        # entries are appended roughly in chronological order
+        times = [x[0] for x in entries]
+        idx = bisect.bisect_left(times, ts)
+        best = None
+        best_diff = window + 1.0
+        for cand_idx in (idx - 1, idx, idx + 1):
+            if 0 <= cand_idx < len(entries):
+                c_ts, c_dom, c_blk = entries[cand_idx]
+                diff = abs(c_ts - ts)
+                if diff <= window and diff < best_diff:
+                    best_diff = diff
+                    best = (c_dom, c_blk)
+        return best
+
+    def resolve(self, ip: str, port: str, ts: float):
+        """Return (resolved_domain_or_None, sniff_blocked_bool)."""
+        if not is_ip_addr(ip):
+            return None, False
+        # 1. Exact (ip, port) within +-8s
+        hit = self._lookup_nearest(self.by_ip_port.get((ip, port or ""), []), ts, 8.0)
+        if hit:
+            return hit
+        # 2. Same IP (any port) within +-8s
+        hit = self._lookup_nearest(self.by_ip.get(ip, []), ts, 8.0)
+        if hit:
+            return hit
+        # 3. Recent cache within +-300s (same CDN/site IP reused by persistent connection)
+        hit = self._lookup_nearest(self.by_ip_port.get((ip, port or ""), []), ts, 300.0)
+        if hit:
+            return hit
+        hit = self._lookup_nearest(self.by_ip.get(ip, []), ts, 300.0)
+        if hit:
+            return hit
+        latest = self.latest_by_ip.get(ip)
+        if latest and abs(latest[0] - ts) <= 1800.0:
+            return latest[1], False
+        return None, False
+
+
+def parse_access_line(line: str, show_dns: bool = False):
     m = ACCESS_RE.match(line.strip())
     if not m:
         return None
@@ -586,15 +749,17 @@ def parse_access_line(line: str):
         return None
 
     route = (m.group("route") or "").strip()
-    # Skip internal Xray API stats/handler calls
     if "api" in route.lower().split():
         return None
 
     _, src_ip, _ = strip_host_port(m.group("src"))
     proto, dest_host, dest_port = strip_host_port(m.group("dest"))
 
-    # Skip localhost internal api polling
     if dest_host in ("127.0.0.1", "::1") and dest_port == "10000":
+        return None
+
+    # Hide background DNS port 53 traffic unless --show-dns is requested
+    if not show_dns and dest_port == "53":
         return None
 
     user = (m.group("email") or "-").strip()
@@ -604,19 +769,32 @@ def parse_access_line(line: str):
     route_lc = route.lower()
     is_blocked = ("blocked" in route_lc) or ("block" == route_lc)
     status = "BLOCKED" if is_blocked else "ALLOW"
+    ts = parse_log_epoch(m.group("date"), m.group("time"))
 
     return {
         "date": m.group("date"),
         "time": m.group("time"),
         "timestamp": f"{m.group('date')} {m.group('time')}",
+        "epoch": ts,
         "user": user,
         "client_ip": src_ip,
         "proto": proto or "tcp",
         "host": dest_host,
+        "dest_ip": dest_host if is_ip_addr(dest_host) else "",
         "port": dest_port,
         "route": route or "-",
         "status": status,
     }
+
+
+def enrich_event_with_sniff(ev: dict, tracker: SniffDomainTracker) -> dict:
+    if tracker and is_ip_addr(ev["host"]):
+        dom, sniff_blk = tracker.resolve(ev["host"], ev["port"], ev["epoch"])
+        if dom:
+            ev["host"] = dom
+            if sniff_blk and ev["status"] != "BLOCKED":
+                ev["status"] = "BLOCKED"
+    return ev
 
 
 def matches_filter(entry: dict, user_filter: str = None, ip_filter: str = None, blocked_only: bool = False) -> bool:
@@ -663,11 +841,16 @@ def get_status_dict() -> dict:
     total_inbounds = 0
     sniff_enabled = 0
     access_log_cfg = ""
+    error_log_cfg = ""
+    loglevel = "unknown"
     if config_exists:
         try:
             with open(XRAY_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
                 parsed = validate_json_with_comments(f.read())
-            access_log_cfg = (parsed.get("log") or {}).get("access", "")
+            log_cfg = parsed.get("log") or {}
+            access_log_cfg = log_cfg.get("access", "")
+            error_log_cfg = log_cfg.get("error", "")
+            loglevel = (log_cfg.get("loglevel") or "warning").lower()
             for ib in parsed.get("inbounds", []):
                 if ib.get("protocol") == "dokodemo-door" or ib.get("tag") == "api":
                     continue
@@ -685,6 +868,10 @@ def get_status_dict() -> dict:
     entries = load_blocklist()
     log_exists = os.path.isfile(ACCESS_LOG)
     log_size = os.path.getsize(ACCESS_LOG) if log_exists else 0
+    err_exists = os.path.isfile(ERROR_LOG)
+    err_size = os.path.getsize(ERROR_LOG) if err_exists else 0
+    sniffing_ready = (total_inbounds > 0 and sniff_enabled == total_inbounds)
+    loglevel_ready = loglevel in ("info", "debug")
 
     return {
         "xray_status": xray_active,
@@ -692,11 +879,18 @@ def get_status_dict() -> dict:
         "config_exists": config_exists,
         "inbounds_total": total_inbounds,
         "sniffing_enabled_count": sniff_enabled,
-        "sniffing_ready": (total_inbounds > 0 and sniff_enabled == total_inbounds),
+        "sniffing_ready": sniffing_ready,
+        "loglevel": loglevel,
+        "loglevel_ready": loglevel_ready,
+        "monitor_ready": (sniffing_ready and loglevel_ready),
         "access_log_path": ACCESS_LOG,
         "access_log_configured": access_log_cfg,
         "access_log_exists": log_exists,
         "access_log_size_bytes": log_size,
+        "error_log_path": ERROR_LOG,
+        "error_log_configured": error_log_cfg,
+        "error_log_exists": err_exists,
+        "error_log_size_bytes": err_size,
         "logrotate_installed": os.path.isfile(LOGROTATE_FILE),
         "blocked_rules_count": len(entries),
         "registered_users_count": len(list_xray_users()),
@@ -713,6 +907,7 @@ def cmd_init(args):
         text = f.read()
 
     new_text, updated, already = ensure_sniffing_in_config_text(text)
+    new_text, loglevel_changed = ensure_info_loglevel_in_config_text(new_text)
     entries = load_blocklist()
     new_text = sync_blocklist_to_config_text(new_text, entries)
 
@@ -730,6 +925,7 @@ def cmd_init(args):
         "ok": True,
         "sniffing_added": updated,
         "sniffing_already_enabled": already,
+        "loglevel_updated_to_info": loglevel_changed,
         "config_changed": changed,
         "logrotate_installed": lr_ok,
         "blocked_rules_synced": len(entries),
@@ -738,9 +934,10 @@ def cmd_init(args):
         print(json.dumps(res, indent=2))
     else:
         print(col(C_GREEN, "[OK] Inisialisasi Site Control selesai."))
-        print(f"  Sniffing ditambahkan : {updated} inbound (sudah aktif sebelumnya: {already})")
+        print(f"  Sniffing ditambahkan       : {updated} inbound (sudah aktif: {already})")
+        print(f"  Log level domain (info)    : {'Diubah ke info' if loglevel_changed else 'Sudah aktif'}")
         print(f"  Aturan blokir disinkronkan : {len(entries)} domain")
-        print(f"  Logrotate Xray       : {'Terpasang' if lr_ok else 'Dilewati'}")
+        print(f"  Logrotate Xray             : {'Terpasang' if lr_ok else 'Dilewati'}")
     return 0
 
 
@@ -754,15 +951,18 @@ def cmd_status(args):
     print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
     xray_c = col(C_GREEN, st["xray_status"]) if st["xray_status"] == "active" else col(C_RED, st["xray_status"])
     sniff_c = col(C_GREEN, f"AKTIF ({st['sniffing_enabled_count']}/{st['inbounds_total']} inbound)") if st["sniffing_ready"] else col(C_YELLOW, f"BELUM LENGKAP ({st['sniffing_enabled_count']}/{st['inbounds_total']} inbound)")
+    lvl_c = col(C_GREEN, f"{st['loglevel']} (nama domain tercatat)") if st["loglevel_ready"] else col(C_YELLOW, f"{st['loglevel']} (perlu 'info' agar domain tampil)")
     print(f"  Xray Service     : {xray_c}")
     print(f"  Domain Sniffing  : {sniff_c}")
+    print(f"  Xray Log Level   : {lvl_c}")
     print(f"  Access Log       : {st['access_log_path']} ({st['access_log_size_bytes'] // 1024} KB)")
+    print(f"  Sniff Error Log  : {st['error_log_path']} ({st['error_log_size_bytes'] // 1024} KB)")
     print(f"  Logrotate        : {'Aktif' if st['logrotate_installed'] else 'Belum dipasang'}")
     print(f"  Akun Xray        : {st['registered_users_count']} akun")
     print(f"  Situs Diblokir   : {st['blocked_rules_count']} aturan manual")
-    if not st["sniffing_ready"]:
+    if not st["monitor_ready"]:
         print()
-        print(col(C_YELLOW, "  [!] Jalankan 'Aktifkan Sniffing Domain' (menu 7) agar nama situs/domain terbaca akurat."))
+        print(col(C_YELLOW, "  [!] Jalankan menu [7] (Aktifkan Sniffing & Domain Log) agar nama domain tampil di monitor."))
     return 0
 
 
@@ -841,8 +1041,8 @@ def cmd_add(args):
     if os.path.isfile(XRAY_CONFIG):
         with open(XRAY_CONFIG, "r", encoding="utf-8") as f:
             text = f.read()
-        # Automatically ensure sniffing is on so domain blocking actually catches SNI/Host
         text, _, _ = ensure_sniffing_in_config_text(text)
+        text, _ = ensure_info_loglevel_in_config_text(text)
         new_text = sync_blocklist_to_config_text(text, entries)
         apply_xray_config(new_text, skip_reload=args.no_reload)
 
@@ -871,7 +1071,6 @@ def cmd_remove(args):
     removed = []
     kept = []
 
-    # Support removing by 1-based list index, rule id, raw domain, or normalized domain
     norm_rule = None
     try:
         _, norm_rule = normalize_domain_input(target)
@@ -920,6 +1119,14 @@ def cmd_remove(args):
     return 0
 
 
+def preload_tracker(tracker: SniffDomainTracker, max_lines: int = 40000):
+    if not os.path.isfile(ERROR_LOG):
+        return
+    with open(ERROR_LOG, "r", encoding="utf-8", errors="ignore") as f:
+        for ln in collections.deque(f, maxlen=max_lines):
+            tracker.feed_line(ln)
+
+
 def cmd_history(args):
     if not os.path.isfile(ACCESS_LOG):
         if args.json:
@@ -928,14 +1135,18 @@ def cmd_history(args):
             print(col(C_YELLOW, f"Log belum ditemukan: {ACCESS_LOG}"))
         return 0
 
+    tracker = SniffDomainTracker()
+    preload_tracker(tracker, max_lines=max(20000, args.scan * 4))
+
     with open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore") as f:
         lines = collections.deque(f, maxlen=args.scan)
 
     events = []
     for ln in lines:
-        ev = parse_access_line(ln)
+        ev = parse_access_line(ln, show_dns=args.show_dns)
         if not ev:
             continue
+        enrich_event_with_sniff(ev, tracker)
         if matches_filter(ev, args.user, args.ip, args.blocked_only):
             events.append(ev)
 
@@ -986,7 +1197,6 @@ def cmd_history(args):
             )
         return 0
 
-    # Recent visits (deduplicate consecutive identical visits within 2 seconds)
     recent = []
     seen_recent = {}
     for ev in events:
@@ -998,6 +1208,8 @@ def cmd_history(args):
 
     recent = recent[-args.limit:]
     if args.json:
+        for ev in recent:
+            ev.pop("epoch", None)
         print(json.dumps({"mode": "recent", "total_events": len(events), "items": recent}, indent=2))
         return 0
 
@@ -1009,6 +1221,32 @@ def cmd_history(args):
     for ev in recent:
         print_event_row(ev)
     return 0
+
+
+def open_tail_handle(path: str):
+    if not os.path.isfile(path):
+        return None, None
+    f = open(path, "r", encoding="utf-8", errors="ignore")
+    f.seek(0, os.SEEK_END)
+    ino = os.fstat(f.fileno()).st_ino
+    return f, ino
+
+
+def check_rotate_handle(path: str, f, cur_ino):
+    try:
+        st = os.stat(path)
+        if f is None:
+            f = open(path, "r", encoding="utf-8", errors="ignore")
+            return f, st.st_ino
+        if st.st_ino != cur_ino:
+            f.close()
+            f = open(path, "r", encoding="utf-8", errors="ignore")
+            return f, st.st_ino
+        if st.st_size < f.tell():
+            f.seek(0)
+        return f, cur_ino
+    except FileNotFoundError:
+        return f, cur_ino
 
 
 def cmd_live(args):
@@ -1031,9 +1269,15 @@ def cmd_live(args):
     print()
     print_event_header()
 
+    tracker = SniffDomainTracker()
+    preload_tracker(tracker, max_lines=15000)
+
     last_seen = {}
 
     def emit(ev):
+        enrich_event_with_sniff(ev, tracker)
+        if not matches_filter(ev, args.user, args.ip, args.blocked_only):
+            return
         if args.dedup_seconds > 0:
             now_t = time.monotonic()
             key = (ev["user"], ev["client_ip"], ev["host"], ev["status"])
@@ -1048,20 +1292,21 @@ def cmd_live(args):
         print_event_row(ev)
         sys.stdout.flush()
 
-    # Show initial recent entries
     if args.initial > 0:
         with open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore") as f:
-            tail_lines = collections.deque(f, maxlen=500)
+            tail_lines = collections.deque(f, maxlen=600)
         init_events = []
         for ln in tail_lines:
-            ev = parse_access_line(ln)
-            if ev and matches_filter(ev, args.user, args.ip, args.blocked_only):
+            ev = parse_access_line(ln, show_dns=args.show_dns)
+            if not ev:
+                continue
+            enrich_event_with_sniff(ev, tracker)
+            if matches_filter(ev, args.user, args.ip, args.blocked_only):
                 init_events.append(ev)
         for ev in init_events[-args.initial:]:
             print_event_row(ev)
         sys.stdout.flush()
 
-    # Real-time tail loop with logrotate/truncation awareness
     stop_flag = False
 
     def _handle_sig(_sig, _frame):
@@ -1071,32 +1316,60 @@ def cmd_live(args):
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
-    f = open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore")
-    try:
-        f.seek(0, os.SEEK_END)
-        cur_ino = os.fstat(f.fileno()).st_ino
-        while not stop_flag:
-            line = f.readline()
-            if line:
-                ev = parse_access_line(line)
-                if ev and matches_filter(ev, args.user, args.ip, args.blocked_only):
-                    emit(ev)
-                continue
+    acc_f, acc_ino = open_tail_handle(ACCESS_LOG)
+    err_f, err_ino = open_tail_handle(ERROR_LOG)
+    pending = collections.deque()  # (monotonic_ts, ev)
 
-            # Check for truncation or rotation
-            try:
-                st = os.stat(ACCESS_LOG)
-                if st.st_ino != cur_ino:
-                    f.close()
-                    f = open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore")
-                    cur_ino = os.fstat(f.fileno()).st_ino
-                elif st.st_size < f.tell():
-                    f.seek(0)
-            except FileNotFoundError:
-                pass
-            time.sleep(0.2)
+    try:
+        while not stop_flag:
+            got_data = False
+
+            # Drain error.log FIRST so newly sniffed domains enter tracker before flushing access events
+            if err_f is not None:
+                while True:
+                    eline = err_f.readline()
+                    if not eline:
+                        break
+                    tracker.feed_line(eline)
+                    got_data = True
+
+            # Read new access.log lines
+            if acc_f is not None:
+                while True:
+                    aline = acc_f.readline()
+                    if not aline:
+                        break
+                    got_data = True
+                    ev = parse_access_line(aline, show_dns=args.show_dns)
+                    if not ev:
+                        continue
+                    if not is_ip_addr(ev["host"]):
+                        emit(ev)
+                    else:
+                        pending.append((time.monotonic(), ev))
+
+            # Flush pending IP events once resolved OR after 0.30s grace window
+            now_m = time.monotonic()
+            while pending:
+                ts_added, ev = pending[0]
+                dom, _ = tracker.resolve(ev["host"], ev["port"], ev["epoch"])
+                if dom is not None or (now_m - ts_added) >= 0.30:
+                    pending.popleft()
+                    emit(ev)
+                else:
+                    break
+
+            if not got_data:
+                acc_f, acc_ino = check_rotate_handle(ACCESS_LOG, acc_f, acc_ino)
+                err_f, err_ino = check_rotate_handle(ERROR_LOG, err_f, err_ino)
+                time.sleep(0.12)
     finally:
-        f.close()
+        for _, ev in pending:
+            emit(ev)
+        if acc_f:
+            acc_f.close()
+        if err_f:
+            err_f.close()
 
     print()
     print(col(C_DIM, "  Live monitor dihentikan."))
@@ -1107,12 +1380,12 @@ def build_parser():
     p = argparse.ArgumentParser(prog="site-control-ctl", description="PanelXray Site Control (Monitor & Manual Site Blocker)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_init = sub.add_parser("init", help="Aktifkan sniffing domain di Xray, siapkan blocklist & logrotate")
+    sp_init = sub.add_parser("init", help="Aktifkan sniffing domain & loglevel info di Xray, siapkan blocklist & logrotate")
     sp_init.add_argument("--no-reload", action="store_true", help="Jangan jalankan xray test / systemctl restart")
     sp_init.add_argument("--json", action="store_true")
     sp_init.set_defaults(func=cmd_init)
 
-    sp_st = sub.add_parser("status", help="Cek status sniffing, log, dan jumlah situs diblokir")
+    sp_st = sub.add_parser("status", help="Cek status sniffing, loglevel, log, dan jumlah situs diblokir")
     sp_st.add_argument("--json", action="store_true")
     sp_st.set_defaults(func=cmd_status)
 
@@ -1144,6 +1417,7 @@ def build_parser():
     sp_hist.add_argument("--user", help="Filter berdasarkan username akun Xray")
     sp_hist.add_argument("--ip", help="Filter berdasarkan IP client")
     sp_hist.add_argument("--blocked-only", action="store_true", help="Hanya tampilkan akses yang diblokir")
+    sp_hist.add_argument("--show-dns", action="store_true", help="Tampilkan juga query DNS port 53")
     sp_hist.add_argument("--top", action="store_true", help="Tampilkan ringkasan top situs terbanyak")
     sp_hist.add_argument("--limit", type=int, default=40, help="Jumlah baris maksimal (default 40)")
     sp_hist.add_argument("--scan", type=int, default=10000, help="Jumlah baris log terakhir yang dipindai")
@@ -1154,6 +1428,7 @@ def build_parser():
     sp_live.add_argument("--user", help="Filter berdasarkan username akun Xray")
     sp_live.add_argument("--ip", help="Filter berdasarkan IP client")
     sp_live.add_argument("--blocked-only", action="store_true", help="Hanya tampilkan akses yang diblokir")
+    sp_live.add_argument("--show-dns", action="store_true", help="Tampilkan juga query DNS port 53")
     sp_live.add_argument("--initial", type=int, default=15, help="Tampilkan N kunjungan terakhir saat mulai")
     sp_live.add_argument("--dedup-seconds", type=float, default=2.0, help="Redam duplikasi request identik dalam N detik")
     sp_live.set_defaults(func=cmd_live)

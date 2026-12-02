@@ -22,7 +22,7 @@ LIGHT='\033[0;37m'
 while IFS= read -r log; do
   [[ -z "$log" ]] && continue
   case "$log" in
-    /var/log/xray/access.log|/var/log/auth.log|/var/log/secure)
+    /var/log/xray/access.log|/var/log/xray/error.log|/var/log/auth.log|/var/log/secure)
       continue
       ;;
   esac
