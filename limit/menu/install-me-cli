@@ -7,7 +7,7 @@ INSTALL_DIR="/opt/${APP_NAME}"
 VENV_DIR="${INSTALL_DIR}/.venv"
 ASSET_CACHE_DIR="/usr/local/share/vpnxray/me-cli-sunset-main"
 TMP_ASSET_DIR="/tmp/${APP_NAME}-asset.$$"
-PANELXRAY_REPO_URL="https://github.com/dalifajr/panelxray.git"
+PANELXRAY_REPO_URL="https://github.com/Khoiru-rozikin19/panelxray.git"
 MECLI_UPSTREAM_REPO_URL="https://github.com/dalifajr/xl-cli.git"
 
 SYNC_ONLY=0

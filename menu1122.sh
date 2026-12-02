@@ -156,7 +156,7 @@ else
    status_dropbear="${z}❌${NC} "
 fi
 # // UPDATE / REVISI all menu
-REVISI="https://raw.githubusercontent.com/dalifajr/panelxray/main/"
+REVISI="https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/"
 
 # // INFO CREATE ACCOUNT
 # \\ Vless account //

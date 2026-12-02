@@ -15,7 +15,7 @@ ipsaya=$(wget -qO- ipinfo.io/ip)
 CITY=$(wget -qO- ipinfo.io/city)
 TIME=$(date '+%d %b %Y')
 REPO="https://raw.githubusercontent.com/nishikazekazata/hah/main/"
-PANEL_REPO="https://raw.githubusercontent.com/dalifajr/panelxray/main/"
+PANEL_REPO="https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/"
 TIMES="10"
 CHATID="-6617783693"
 KEY="6751589620:AAHwjP6dzZhuqeyUOdYFc6742Q1YUVF1EjM"
@@ -415,7 +415,7 @@ download_config() {
     menu_src="${repo_root}/limit/menu"
     if [ ! -d "${menu_src}" ]; then
         rm -rf /tmp/panelxray-assets
-        git clone --depth 1 https://github.com/dalifajr/panelxray.git /tmp/panelxray-assets >/dev/null 2>&1 || {
+        git clone --depth 1 https://github.com/Khoiru-rozikin19/panelxray.git /tmp/panelxray-assets >/dev/null 2>&1 || {
             echo "Failed to get menu source"
             return 1
         }

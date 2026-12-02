@@ -80,9 +80,9 @@ run_kyt_installer() {
 
   tmp_script="/tmp/kyt-maintenance.sh"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL https://raw.githubusercontent.com/dalifajr/panelxray/main/scripts/maintenance/kyt.sh -o "$tmp_script"
+    curl -fsSL https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/scripts/maintenance/kyt.sh -o "$tmp_script"
   else
-    wget -qO "$tmp_script" https://raw.githubusercontent.com/dalifajr/panelxray/main/scripts/maintenance/kyt.sh
+    wget -qO "$tmp_script" https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/scripts/maintenance/kyt.sh
   fi
 
   if [[ -s "$tmp_script" ]]; then

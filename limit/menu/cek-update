@@ -12,8 +12,8 @@ fi
 
 set -Eeuo pipefail
 
-REPO_URL="https://github.com/dalifajr/panelxray.git"
-REPO_API="https://api.github.com/repos/dalifajr/panelxray"
+REPO_URL="https://github.com/Khoiru-rozikin19/panelxray.git"
+REPO_API="https://api.github.com/repos/Khoiru-rozikin19/panelxray"
 TARGET_SBIN="/usr/local/sbin"
 STATE_FILE="/etc/kyt/panelxray-revision"
 TMP_DIR="/tmp/panelxray-menu-update.$$"
@@ -191,7 +191,7 @@ fetch_repo() {
   mkdir -p "$TMP_DIR/src"
   if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     local archive_url extracted_dir
-    archive_url="https://codeload.github.com/dalifajr/panelxray/tar.gz/refs/heads/$BRANCH"
+    archive_url="https://codeload.github.com/Khoiru-rozikin19/panelxray/tar.gz/refs/heads/$BRANCH"
     log_warn "Git clone gagal, mencoba fallback download tarball GitHub..."
     if curl -fsSL --max-time 60 "$archive_url" -o "$TMP_DIR/repo.tgz" 2>>"$UPDATE_LOG" && \
        tar -xzf "$TMP_DIR/repo.tgz" -C "$TMP_DIR/src" 2>>"$UPDATE_LOG"; then

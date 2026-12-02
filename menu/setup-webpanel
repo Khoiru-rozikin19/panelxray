@@ -28,7 +28,7 @@ mkdir -p /var/www
 echo -e "[\e[32mINFO\e[0m] Mengunduh source code Web Panel terbaru..."
 TMP_REPO="/tmp/panelxray-webpanel-setup"
 rm -rf $TMP_REPO
-git clone https://github.com/dalifajr/panelxray.git $TMP_REPO
+git clone https://github.com/Khoiru-rozikin19/panelxray.git $TMP_REPO
 
 if [ -d "$TMP_REPO/limit/webpanel-mvc" ]; then
     rm -rf /var/www/webpanel-mvc

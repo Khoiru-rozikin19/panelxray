@@ -106,7 +106,7 @@ safe_apt_update() {
 if [ ! -d "${ASSET_ROOT}/bot" ] || [ ! -d "${ASSET_ROOT}/kyt" ]; then
 	TMP_ASSET="/tmp/panelxray-assets"
 	rm -rf "${TMP_ASSET}"
-	git clone --depth 1 https://github.com/dalifajr/panelxray.git "${TMP_ASSET}" >/dev/null 2>&1 || {
+	git clone --depth 1 https://github.com/Khoiru-rozikin19/panelxray.git "${TMP_ASSET}" >/dev/null 2>&1 || {
 		echo "Gagal mengambil source bot/kyt"
 		exit 1
 	}

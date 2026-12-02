@@ -150,8 +150,7 @@ safe_apt_update() {
     return 1
 }
 
-USERS_REMOTE_URL="https://raw.githubusercontent.com/dalifajr/rqsbababyl/refs/heads/main/init.txt"
-REPO="https://raw.githubusercontent.com/dalifajr/panelxray/main/"
+REPO="https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/"
 INSTALL_LOGIN_USER=""
 INSTALL_LOGIN_EXP=""
 
@@ -566,108 +565,33 @@ ui_run_bg_with_spinner() {
     return "$rc"
 }
 
-load_subscription_users() {
-    local content
+setup_install_user() {
+    local input_user default_user
+    default_user="$(cat /usr/bin/user 2>/dev/null || hostname -s 2>/dev/null || echo Admin)"
+    default_user="${default_user#"${default_user%%[![:space:]]*}"}"
+    default_user="${default_user%"${default_user##*[![:space:]]}"}"
+    [[ -z "$default_user" ]] && default_user="Admin"
 
-    if command -v curl >/dev/null 2>&1; then
-        content="$(curl -fsSL "$USERS_REMOTE_URL" 2>/dev/null || true)"
-    elif command -v wget >/dev/null 2>&1; then
-        content="$(wget -qO- "$USERS_REMOTE_URL" 2>/dev/null || true)"
-    fi
-
-    [[ -n "$content" ]] || return 1
-    echo "$content"
-}
-
-resolve_subscription_expiry() {
-    local users_data login_user
-    users_data="$1"
-    login_user="$2"
-
-    local line normalized user exp login_lc user_lc
-    login_lc="$(printf '%s' "$login_user" | tr '[:upper:]' '[:lower:]')"
-
-    while IFS= read -r line; do
-        # Normalize BOM/CRLF and surrounding whitespace.
-        line="${line#$'\xEF\xBB\xBF'}"
-        line="${line%$'\r'}"
-        line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]\+//' -e 's/[[:space:]]\+$//')"
-        [[ -z "$line" || "${line#\#}" != "$line" ]] && continue
-
-        # Accept: user|expiry, user,expiry, or user<space>expiry
-        normalized="${line//,/|}"
-        if [[ "$normalized" == *"|"* ]]; then
-            user="${normalized%%|*}"
-            exp="${normalized#*|}"
-        else
-            user="${normalized%%[[:space:]]*}"
-            exp="${normalized#*[[:space:]]}"
-        fi
-
-        user="$(printf '%s' "$user" | sed -e 's/^[[:space:]]\+//' -e 's/[[:space:]]\+$//')"
-        exp="$(printf '%s' "$exp" | sed -e 's/^[[:space:]]\+//' -e 's/[[:space:]]\+$//')"
-        user_lc="$(printf '%s' "$user" | tr '[:upper:]' '[:lower:]')"
-
-        if [[ "$user_lc" == "$login_lc" && -n "$exp" ]]; then
-            printf '%s\n' "$exp"
-            return 0
-        fi
-    done <<< "$users_data"
-
-    return 1
-}
-
-enforce_subscription_login() {
-    local users_data input_user expiry today_ts exp_ts
     clear
     ui_banner "Autonomous VPN Server Deployment Pipeline — Ubuntu & Debian"
-    ui_section "Autentikasi Lisensi" "(Pre-Install)"
-    printf '  %sMasukkan username terdaftar dari server lisensi%s\n\n' "$UI_FAINT" "$UI_R"
+    ui_section "Identitas Panel" "(Pre-Install)"
+    printf '  %sMasukkan nama/username untuk tampilan panel (tekan Enter untuk default: %s)%s\n\n' "$UI_FAINT" "$default_user" "$UI_R"
 
-    users_data="$(load_subscription_users 2>/dev/null || true)"
-
-    if [[ -z "$users_data" ]]; then
-        ui_status err "Gagal memuat data user dari server lisensi (raw GitHub)."
-        printf '     %sPastikan URL raw GitHub aktif dan server memiliki koneksi internet.%s\n\n' "$UI_MUTED" "$UI_R"
-        exit 1
-    fi
-
-    printf '  %s❯%s Username: ' "$UI_ACC" "$UI_R"
+    printf '  %s❯%s Username [%s]: ' "$UI_ACC" "$UI_R" "$default_user"
     read -r input_user
-    input_user="$(echo "$input_user" | xargs)"
-    if [[ -z "$input_user" ]]; then
-        ui_status err "Username tidak boleh kosong."
-        exit 1
-    fi
-
-    expiry="$(resolve_subscription_expiry "$users_data" "$input_user" 2>/dev/null || true)"
-    if [[ -z "$expiry" ]]; then
-        ui_status err "Username '${input_user}' tidak terdaftar."
-        exit 1
-    fi
-
-    if [[ "$expiry" != "Lifetime" ]]; then
-        if ! date -d "$expiry" +%s >/dev/null 2>&1; then
-            ui_status err "Format expiry untuk user ${input_user} tidak valid: ${expiry}"
-            exit 1
-        fi
-        today_ts="$(date -d "$(date +%F)" +%s)"
-        exp_ts="$(date -d "$expiry" +%s)"
-        if [[ "$exp_ts" -lt "$today_ts" ]]; then
-            ui_status err "Masa aktif user ${input_user} sudah habis pada ${expiry}."
-            exit 1
-        fi
-    fi
+    input_user="${input_user#"${input_user%%[![:space:]]*}"}"
+    input_user="${input_user%"${input_user##*[![:space:]]}"}"
+    [[ -z "$input_user" ]] && input_user="$default_user"
 
     INSTALL_LOGIN_USER="$input_user"
-    INSTALL_LOGIN_EXP="$expiry"
+    INSTALL_LOGIN_EXP="Lifetime"
 
     echo "$INSTALL_LOGIN_USER" >/usr/bin/user
     echo "$INSTALL_LOGIN_EXP" >/usr/bin/e
     chmod 644 /usr/bin/user /usr/bin/e 2>/dev/null || true
 
     printf '\n'
-    ui_status ok "Login berhasil! Mempersiapkan repositori & lingkungan sistem..."
+    ui_status ok "Identitas tersimpan! Mempersiapkan repositori & lingkungan sistem..."
     printf '    %sUser   :%s %s@%s%s\n' "$UI_GRAY" "$UI_R" "$UI_WHITE" "$INSTALL_LOGIN_USER" "$UI_R"
     printf '    %sExpiry :%s %s%s%s\n\n' "$UI_GRAY" "$UI_R" "$UI_CYAN" "$INSTALL_LOGIN_EXP" "$UI_R"
 }
@@ -738,7 +662,7 @@ function pasang_domain() {
     fi
 }
 
-enforce_subscription_login
+setup_install_user
 
 enforce_official_ubuntu24_repos >>"$INSTALL_LOG_FILE" 2>&1 || true
 sanitize_apt_sources >>"$INSTALL_LOG_FILE" 2>&1 || true
@@ -2131,7 +2055,7 @@ function menu(){
     if [ ! -d "${menu_src}" ]; then
         tmp_repo="/tmp/panelxray-assets"
         rm -rf "${tmp_repo}"
-        git clone --depth 1 https://github.com/dalifajr/panelxray.git "${tmp_repo}" >/dev/null 2>&1 || {
+        git clone --depth 1 https://github.com/Khoiru-rozikin19/panelxray.git "${tmp_repo}" >/dev/null 2>&1 || {
             print_error "Gagal mengambil source menu dari repository"
             return 1
         }

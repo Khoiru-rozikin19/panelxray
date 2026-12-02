@@ -27,7 +27,7 @@ Catatan Ubuntu 24.04:
 
 ```bash
 rm -f ~/premi.sh ~/premi.sh.*
-wget -qO ~/premi.sh https://raw.githubusercontent.com/dalifajr/panelxray/main/premi.sh
+wget -qO ~/premi.sh https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/premi.sh
 chmod +x ~/premi.sh
 bash ~/premi.sh
 ```
@@ -35,7 +35,7 @@ bash ~/premi.sh
 ## Update Script
 
 ```bash
-wget -qO ~/update.sh https://raw.githubusercontent.com/dalifajr/panelxray/main/update.sh
+wget -qO ~/update.sh https://raw.githubusercontent.com/Khoiru-rozikin19/panelxray/main/update.sh
 chmod +x ~/update.sh
 bash ~/update.sh
 ```
