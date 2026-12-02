@@ -60,7 +60,11 @@
           "sockopt": {
             "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
           }
-        }
+        },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
      },
      {
      "listen": "127.0.0.1",
@@ -83,7 +87,11 @@
            "sockopt": {
              "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
            }
-         }
+         },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
        },
        {
       "listen": "127.0.0.1",
@@ -107,7 +115,11 @@
             "sockopt": {
               "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
             }
-         }
+         },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
      },
       {
          "listen": "127.0.0.1",
@@ -131,7 +143,11 @@
            "sockopt": {
              "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
            }
-        }
+        },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
      },
       {
         "listen": "127.0.0.1",
@@ -154,7 +170,11 @@
            "sockopt": {
              "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
            }
-        }
+        },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
      },
      {
       "listen": "127.0.0.1",
@@ -177,7 +197,11 @@
           "sockopt": {
             "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
           }
-        }
+        },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
      },
      {
         "listen": "127.0.0.1",
@@ -200,7 +224,11 @@
          "sockopt": {
            "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
          }
-      }
+      },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
+       }
    },
    {
     "listen": "127.0.0.1",
@@ -224,6 +252,10 @@
           "sockopt": {
             "trustedXForwardedFor": ["X-Forwarded-For", "X-Real-IP"]
           }
+       },
+       "sniffing": {
+         "enabled": true,
+         "destOverride": ["http", "tls", "quic"]
        }
     }
   ],

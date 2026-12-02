@@ -133,6 +133,7 @@ thm_menu_item 16 "ZI-VPN PANEL (OPSIONAL)"
 thm_menu_item 17 "MYNYAK ENGSEL PANEL (OPSIONAL)"
 thm_menu_item 18 "SETUP WEBPANEL LARAVEL"
 thm_menu_item 19 "UNINSTALL WEBPANEL LARAVEL"
+thm_menu_item 20 "MONITOR & BLOKIR SITUS (KELUARGA)"
 
 thm_section "SCRIPT INFO"
 thm_info_row "CLIENT" "$username"
@@ -143,10 +144,10 @@ thm_info_row "DAYS LEFT" "$days_left"
 thm_footer
 echo
 if declare -F thm_prompt >/dev/null; then
-  thm_prompt "Options [ 1 - 19 ] >>> "
+  thm_prompt "Options [ 1 - 20 ] >>> "
   read -r opt
 else
-  read -rp "Options [ 1 - 19 ] >>> " opt
+  read -rp "Options [ 1 - 20 ] >>> " opt
 fi
 echo
 
@@ -178,5 +179,6 @@ case "$opt" in
   ;;
 18) clear ; setup-webpanel ;;
 19) clear ; uninstall-webpanel ;;
+20) clear ; m-sitecontrol ;;
 *) clear ; menu ;;
 esac

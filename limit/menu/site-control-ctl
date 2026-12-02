@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+"""
+PanelXray Site Control Engine (CLI & Web-ready JSON backend)
+- Real-time client IP + user + visited domain monitoring from Xray access.log
+- Manual domain blocking (global or per-user) via Xray routing rules
+- Surgical comment-preserving edits for /etc/xray/config.json (keeps #vmess/#vless/### markers intact)
+"""
+
+import argparse
+import collections
+import datetime
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+XRAY_CONFIG = os.environ.get("SITE_CONTROL_XRAY_CONFIG", "/etc/xray/config.json")
+ACCESS_LOG = os.environ.get("SITE_CONTROL_ACCESS_LOG", "/var/log/xray/access.log")
+STATE_DIR = os.environ.get("SITE_CONTROL_STATE_DIR", "/etc/kyt/site-control")
+BLOCKLIST_FILE = os.path.join(STATE_DIR, "blocklist.json")
+LOGROTATE_FILE = os.environ.get("SITE_CONTROL_LOGROTATE_FILE", "/etc/logrotate.d/xray-site-control")
+XRAY_BIN = os.environ.get("SITE_CONTROL_XRAY_BIN", "/usr/local/bin/xray")
+
+BEGIN_MARKER = "#BEGIN_SITE_CONTROL_RULES"
+END_MARKER = "#END_SITE_CONTROL_RULES"
+
+# ANSI Colors
+C_RESET = "\033[0m"
+C_BOLD = "\033[1m"
+C_DIM = "\033[90m"
+C_CYAN = "\033[96m"
+C_GREEN = "\033[92m"
+C_RED = "\033[91m"
+C_YELLOW = "\033[93m"
+C_WHITE = "\033[97m"
+C_MAGENTA = "\033[95m"
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def col(code: str, text: str) -> str:
+    if not use_color():
+        return text
+    return f"{code}{text}{C_RESET}"
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def strip_hash_comments(text: str) -> str:
+    out = []
+    for line in text.splitlines(True):
+        if line.lstrip().startswith("#"):
+            out.append("\n" if line.endswith("\n") else "")
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def find_matching_delim(text: str, start_idx: int, open_ch: str, close_ch: str) -> int:
+    """Find matching closing brace/bracket while skipping JSON strings and # comment lines."""
+    depth = 0
+    in_str = False
+    escape = False
+    i = start_idx
+    n = len(text)
+    line_start = (start_idx == 0 or text[start_idx - 1] == "\n")
+
+    while i < n:
+        ch = text[i]
+        if not in_str and line_start:
+            # Skip whitespace to check if line starts with '#'
+            j = i
+            while j < n and text[j] in (" ", "\t", "\r"):
+                j += 1
+            if j < n and text[j] == "#":
+                nl = text.find("\n", j)
+                if nl == -1:
+                    return -1
+                i = nl + 1
+                line_start = True
+                continue
+        line_start = (ch == "\n")
+
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def find_key_value_span(text: str, key: str, start: int = 0, end: int = -1):
+    """Find `"key": <val>` inside text[start:end] at top-level or nested, returning (key_pos, val_start, val_end)."""
+    if end == -1:
+        end = len(text)
+    pattern = re.compile(rf'"{re.escape(key)}"\s*:\s*')
+    for m in pattern.finditer(text, start, end):
+        # Ensure match isn't inside a # comment line
+        line_begin = text.rfind("\n", 0, m.start()) + 1
+        if text[line_begin:m.start()].lstrip().startswith("#"):
+            continue
+        val_start = m.end()
+        if val_start >= end:
+            continue
+        ch = text[val_start]
+        if ch == "{":
+            val_end = find_matching_delim(text, val_start, "{", "}")
+        elif ch == "[":
+            val_end = find_matching_delim(text, val_start, "[", "]")
+        else:
+            continue
+        if val_end != -1 and val_end < end:
+            return m.start(), val_start, val_end
+    return None
+
+
+def iter_array_objects(text: str, arr_start: int, arr_end: int):
+    """Yield (obj_start, obj_end) for each top-level {...} inside array text[arr_start:arr_end+1]."""
+    i = arr_start + 1
+    in_str = False
+    escape = False
+    line_start = False
+
+    while i < arr_end:
+        ch = text[i]
+        if not in_str and line_start:
+            j = i
+            while j < arr_end and text[j] in (" ", "\t", "\r"):
+                j += 1
+            if j < arr_end and text[j] == "#":
+                nl = text.find("\n", j, arr_end)
+                if nl == -1:
+                    break
+                i = nl + 1
+                line_start = True
+                continue
+        line_start = (ch == "\n")
+
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                obj_end = find_matching_delim(text, i, "{", "}")
+                if obj_end == -1 or obj_end > arr_end:
+                    break
+                yield i, obj_end
+                i = obj_end
+        i += 1
+
+
+def detect_eol(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def ensure_sniffing_in_config_text(text: str):
+    """Surgically enable sniffing (http, tls, quic) on all non-api inbounds while preserving all # comments."""
+    span = find_key_value_span(text, "inbounds")
+    if not span:
+        raise RuntimeError("Bagian 'inbounds' tidak ditemukan di config.json")
+    _, arr_start, arr_end = span
+    eol = detect_eol(text)
+
+    insertions = []
+    updated_count = 0
+    already_count = 0
+
+    for obj_start, obj_end in iter_array_objects(text, arr_start, arr_end):
+        obj_text = text[obj_start:obj_end + 1]
+        # Skip API / dokodemo-door inbound
+        if re.search(r'"protocol"\s*:\s*"dokodemo-door"', obj_text) or re.search(r'"tag"\s*:\s*"api"', obj_text):
+            continue
+        if re.search(r'"sniffing"\s*:', obj_text):
+            already_count += 1
+            continue
+        # Insert sniffing block cleanly before closing brace of this inbound object
+        # Find last non-whitespace char before obj_end (skipping trailing comments if any)
+        ins_pos = obj_end
+        before = text[obj_start:obj_end].rstrip()
+        comma_pos = obj_start + len(before)
+        sniff_snippet = (
+            "," + eol +
+            '       "sniffing": {' + eol +
+            '         "enabled": true,' + eol +
+            '         "destOverride": ["http", "tls", "quic"]' + eol +
+            '       }'
+        )
+        insertions.append((comma_pos, sniff_snippet))
+        updated_count += 1
+
+    new_text = text
+    for pos, snippet in reversed(insertions):
+        new_text = new_text[:pos] + snippet + new_text[pos:]
+
+    return new_text, updated_count, already_count
+
+
+def build_xray_block_rules(entries: list) -> list:
+    """Build compact Xray routing rules from manual blocklist entries."""
+    global_domains = []
+    user_domains = collections.defaultdict(list)
+
+    for item in entries:
+        rule_dom = item.get("rule", "").strip()
+        scope = (item.get("scope") or "all").strip()
+        if not rule_dom:
+            continue
+        if scope.lower() == "all":
+            if rule_dom not in global_domains:
+                global_domains.append(rule_dom)
+        else:
+            if rule_dom not in user_domains[scope]:
+                user_domains[scope].append(rule_dom)
+
+    rules = []
+    if global_domains:
+        rules.append({
+            "type": "field",
+            "outboundTag": "blocked",
+            "domain": global_domains,
+        })
+    for user in sorted(user_domains.keys()):
+        rules.append({
+            "type": "field",
+            "outboundTag": "blocked",
+            "user": [user],
+            "domain": user_domains[user],
+        })
+    return rules
+
+
+def sync_blocklist_to_config_text(text: str, entries: list) -> str:
+    """Surgically update managed manual block rules inside routing.rules without touching any # user markers."""
+    eol = detect_eol(text)
+
+    # First strip any existing managed block cleanly
+    marker_re = re.compile(
+        r'[ \t]*' + re.escape(BEGIN_MARKER) + r'[\s\S]*?' + re.escape(END_MARKER) + r'[ \t]*\r?\n?',
+        re.MULTILINE
+    )
+    cleaned = marker_re.sub("", text)
+
+    rules_to_add = build_xray_block_rules(entries)
+    if not rules_to_add:
+        return cleaned
+
+    routing_span = find_key_value_span(cleaned, "routing")
+    if not routing_span:
+        raise RuntimeError("Bagian 'routing' tidak ditemukan di config.json")
+    _, r_start, r_end = routing_span
+
+    rules_span = find_key_value_span(cleaned, "rules", r_start, r_end + 1)
+    if not rules_span:
+        raise RuntimeError("Bagian 'routing.rules' tidak ditemukan di config.json")
+    _, arr_start, arr_end = rules_span
+
+    # Decide insertion point: right after the first rule if it's the api inbound rule; else right after '['
+    objs = list(iter_array_objects(cleaned, arr_start, arr_end))
+    insert_after_first_api = False
+    if objs:
+        first_s, first_e = objs[0]
+        first_txt = cleaned[first_s:first_e + 1]
+        if '"inboundTag"' in first_txt and '"api"' in first_txt:
+            insert_after_first_api = True
+
+    rendered_rules = []
+    for rule in rules_to_add:
+        raw_json = json.dumps(rule, indent=2)
+        indented = eol.join("      " + ln for ln in raw_json.splitlines())
+        rendered_rules.append(indented)
+
+    if insert_after_first_api:
+        _, first_e = objs[0]
+        # Advance past any existing comma & newline right after first rule
+        after_first = first_e + 1
+        while after_first < arr_end and cleaned[after_first] in (" ", "\t", "\r", "\n"):
+            after_first += 1
+        has_more_rules = (after_first < arr_end and cleaned[after_first] == ",")
+        if has_more_rules:
+            # Skip comma and trailing spaces/newline
+            comma_pos = after_first
+            ins_pos = comma_pos + 1
+            if ins_pos < len(cleaned) and cleaned[ins_pos:ins_pos + 2] == "\r\n":
+                ins_pos += 2
+            elif ins_pos < len(cleaned) and cleaned[ins_pos] == "\n":
+                ins_pos += 1
+            block_body = ("," + eol).join(rendered_rules) + ","
+            managed_block = (
+                f"      {BEGIN_MARKER}{eol}"
+                f"{block_body}{eol}"
+                f"      {END_MARKER}{eol}"
+            )
+            return cleaned[:ins_pos] + managed_block + cleaned[ins_pos:]
+        else:
+            # First api rule was the ONLY rule
+            block_body = ("," + eol).join(rendered_rules)
+            managed_block = (
+                f",{eol}"
+                f"      {BEGIN_MARKER}{eol}"
+                f"{block_body}{eol}"
+                f"      {END_MARKER}{eol}"
+            )
+            return cleaned[:first_e + 1] + managed_block + cleaned[first_e + 1:]
+    else:
+        ins_pos = arr_start + 1
+        if ins_pos < len(cleaned) and cleaned[ins_pos:ins_pos + 2] == "\r\n":
+            ins_pos += 2
+        elif ins_pos < len(cleaned) and cleaned[ins_pos] == "\n":
+            ins_pos += 1
+        suffix = "," if objs else ""
+        block_body = ("," + eol).join(rendered_rules) + suffix
+        managed_block = (
+            f"      {BEGIN_MARKER}{eol}"
+            f"{block_body}{eol}"
+            f"      {END_MARKER}{eol}"
+        )
+        return cleaned[:ins_pos] + managed_block + cleaned[ins_pos:]
+
+
+def validate_json_with_comments(text: str):
+    stripped = strip_hash_comments(text)
+    return json.loads(stripped)
+
+
+def find_xray_bin():
+    if os.path.isfile(XRAY_BIN) and os.access(XRAY_BIN, os.X_OK):
+        return XRAY_BIN
+    return shutil.which("xray")
+
+
+def apply_xray_config(new_text: str, skip_reload: bool = False):
+    # 1. Validate JSON syntax in Python first
+    try:
+        validate_json_with_comments(new_text)
+    except Exception as exc:
+        raise RuntimeError(f"Validasi JSON config.json gagal: {exc}") from exc
+
+    cfg_dir = os.path.dirname(os.path.abspath(XRAY_CONFIG))
+    os.makedirs(cfg_dir, exist_ok=True)
+
+    # 2. Write temp file and run `xray run -test -config` if binary exists
+    fd, tmp_path = tempfile.mkstemp(prefix=".xray-sitecontrol-", suffix=".json", dir=cfg_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(new_text)
+
+        xbin = find_xray_bin()
+        if xbin and not skip_reload:
+            proc = subprocess.run(
+                [xbin, "run", "-test", "-config", tmp_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"Xray config test gagal:\n{err_msg}")
+
+        # Preserve original mode/ownership if exists
+        backup_path = XRAY_CONFIG + ".bak.sitecontrol"
+        had_orig = os.path.isfile(XRAY_CONFIG)
+        if had_orig:
+            st = os.stat(XRAY_CONFIG)
+            shutil.copy2(XRAY_CONFIG, backup_path)
+            try:
+                os.chmod(tmp_path, st.st_mode)
+                os.chown(tmp_path, st.st_uid, st.st_gid)
+            except Exception:
+                pass
+
+        os.replace(tmp_path, XRAY_CONFIG)
+        tmp_path = None
+
+        if not skip_reload and shutil.which("systemctl"):
+            proc = subprocess.run(
+                ["systemctl", "restart", "xray"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode != 0:
+                if had_orig and os.path.isfile(backup_path):
+                    shutil.copy2(backup_path, XRAY_CONFIG)
+                    subprocess.run(["systemctl", "restart", "xray"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                raise RuntimeError(f"Gagal restart Xray (config dikembalikan ke backup): {proc.stderr.strip()}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def load_blocklist() -> list:
+    if not os.path.isfile(BLOCKLIST_FILE):
+        return []
+    try:
+        with open(BLOCKLIST_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and isinstance(data.get("rules"), list):
+            return data["rules"]
+    except Exception:
+        return []
+    return []
+
+
+def save_blocklist(entries: list):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    payload = {
+        "updated_at": now_iso(),
+        "rules": entries,
+    }
+    fd, tmp_path = tempfile.mkstemp(prefix=".blocklist-", suffix=".json", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, BLOCKLIST_FILE)
+        try:
+            os.chmod(BLOCKLIST_FILE, 0o644)
+        except Exception:
+            pass
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def normalize_domain_input(raw: str):
+    """Normalize user input (URL or domain or prefix:val) into (display_domain, xray_rule_value)."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("Domain tidak boleh kosong.")
+
+    # Explicit Xray prefix support
+    for prefix in ("domain:", "full:", "keyword:", "regexp:"):
+        if s.lower().startswith(prefix):
+            val = s[len(prefix):].strip().lower()
+            if not val:
+                raise ValueError(f"Nilai setelah '{prefix}' tidak boleh kosong.")
+            if prefix in ("domain:", "full:") and (" " in val or "/" in val):
+                raise ValueError(f"Format domain tidak valid: {val}")
+            display = val if prefix == "domain:" else f"{prefix}{val}"
+            return display, f"{prefix}{val}"
+
+    # Strip URL scheme / path / query / port
+    s = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", s)
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[-1]
+    if ":" in s and not s.startswith("["):
+        s = s.split(":", 1)[0]
+    s = s.strip().strip(".").lower()
+
+    if s.startswith("www.") and s.count(".") >= 2:
+        s = s[4:]
+
+    if not s or "." not in s or not re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$", s):
+        raise ValueError(f"Format domain tidak valid: '{raw}'. Contoh: tiktok.com atau keyword:judi")
+
+    return s, f"domain:{s}"
+
+
+def list_xray_users() -> list:
+    """List registered Xray usernames from /etc/xray/config.json markers and email fields."""
+    users = []
+    seen = set()
+    if not os.path.isfile(XRAY_CONFIG):
+        return users
+    with open(XRAY_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = re.match(r"^(?:###|#&|#!|#!#)\s+(\S+)", line)
+            if m:
+                u = m.group(1)
+                if u not in seen:
+                    seen.add(u)
+                    users.append(u)
+                continue
+            em = re.search(r'"email"\s*:\s*"([^"]+)"', line)
+            if em:
+                u = em.group(1).strip()
+                if u and u not in seen:
+                    seen.add(u)
+                    users.append(u)
+    return users
+
+
+def install_logrotate():
+    if os.name == "nt":
+        return False
+    logrotate_dir = os.path.dirname(LOGROTATE_FILE)
+    if not os.path.isdir(logrotate_dir):
+        return False
+    content = (
+        f"{ACCESS_LOG} /var/log/xray/error.log {{\n"
+        "    daily\n"
+        "    rotate 7\n"
+        "    maxsize 30M\n"
+        "    missingok\n"
+        "    notifempty\n"
+        "    compress\n"
+        "    delaycompress\n"
+        "    copytruncate\n"
+        "}\n"
+    )
+    with open(LOGROTATE_FILE, "w", encoding="utf-8") as f:
+        f.write(content)
+    return True
+
+
+def strip_host_port(token: str):
+    """Split '[ipv6]:port' or 'host:port' or 'tcp:host:port' into (proto, host, port)."""
+    t = (token or "").strip()
+    proto = ""
+    if t.startswith("tcp:") or t.startswith("udp:"):
+        proto = t[:3]
+        t = t[4:]
+    host = t
+    port = ""
+    if t.startswith("["):
+        end = t.find("]")
+        if end != -1:
+            host = t[1:end]
+            rest = t[end + 1:]
+            if rest.startswith(":"):
+                port = rest[1:]
+    elif ":" in t:
+        # Careful with bare IPv6 without brackets
+        if t.count(":") == 1:
+            host, port = t.rsplit(":", 1)
+        else:
+            host = t
+    return proto, host, port
+
+
+ACCESS_RE = re.compile(
+    r"^(?P<date>\d{4}/\d{2}/\d{2})\s+"
+    r"(?P<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+"
+    r"(?:from\s+)?(?P<src>\S+)\s+"
+    r"(?P<action>accepted|rejected)\s+"
+    r"(?P<dest>\S+)"
+    r"(?:\s+\[(?P<route>[^\]]+)\])?"
+    r"(?:.*?\bemail:\s*(?P<email>\S+))?"
+)
+
+
+def parse_access_line(line: str):
+    m = ACCESS_RE.match(line.strip())
+    if not m:
+        return None
+    if m.group("action") != "accepted":
+        return None
+
+    route = (m.group("route") or "").strip()
+    # Skip internal Xray API stats/handler calls
+    if "api" in route.lower().split():
+        return None
+
+    _, src_ip, _ = strip_host_port(m.group("src"))
+    proto, dest_host, dest_port = strip_host_port(m.group("dest"))
+
+    # Skip localhost internal api polling
+    if dest_host in ("127.0.0.1", "::1") and dest_port == "10000":
+        return None
+
+    user = (m.group("email") or "-").strip()
+    if src_ip in ("127.0.0.1", "::1") and user == "-":
+        return None
+
+    route_lc = route.lower()
+    is_blocked = ("blocked" in route_lc) or ("block" == route_lc)
+    status = "BLOCKED" if is_blocked else "ALLOW"
+
+    return {
+        "date": m.group("date"),
+        "time": m.group("time"),
+        "timestamp": f"{m.group('date')} {m.group('time')}",
+        "user": user,
+        "client_ip": src_ip,
+        "proto": proto or "tcp",
+        "host": dest_host,
+        "port": dest_port,
+        "route": route or "-",
+        "status": status,
+    }
+
+
+def matches_filter(entry: dict, user_filter: str = None, ip_filter: str = None, blocked_only: bool = False) -> bool:
+    if user_filter and entry["user"].lower() != user_filter.lower():
+        return False
+    if ip_filter and entry["client_ip"] != ip_filter:
+        return False
+    if blocked_only and entry["status"] != "BLOCKED":
+        return False
+    return True
+
+
+def clip(s: str, width: int) -> str:
+    if len(s) <= width:
+        return s
+    return s[: max(1, width - 1)] + "~"
+
+
+def print_event_header():
+    hdr = f"{'WAKTU':<8} | {'USER':<12} | {'IP CLIENT':<15} | {'SITUS / DOMAIN':<34} | {'STATUS':<7}"
+    sep = "-" * len(hdr)
+    print(col(C_CYAN, sep))
+    print(col(C_BOLD + C_WHITE, hdr))
+    print(col(C_CYAN, sep))
+
+
+def print_event_row(e: dict):
+    t_str = f"{e['time']:<8}"
+    u_str = f"{clip(e['user'], 12):<12}"
+    ip_str = f"{clip(e['client_ip'], 15):<15}"
+    host_display = e["host"] if not e["port"] or e["port"] in ("443", "80") else f"{e['host']}:{e['port']}"
+    h_str = f"{clip(host_display, 34):<34}"
+    if e["status"] == "BLOCKED":
+        st_str = col(C_BOLD + C_RED, "BLOCKED")
+        h_col = col(C_RED, h_str)
+    else:
+        st_str = col(C_GREEN, "ALLOW  ")
+        h_col = col(C_WHITE, h_str)
+    print(f"{col(C_DIM, t_str)} | {col(C_YELLOW, u_str)} | {col(C_CYAN, ip_str)} | {h_col} | {st_str}")
+
+
+def get_status_dict() -> dict:
+    config_exists = os.path.isfile(XRAY_CONFIG)
+    total_inbounds = 0
+    sniff_enabled = 0
+    access_log_cfg = ""
+    if config_exists:
+        try:
+            with open(XRAY_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
+                parsed = validate_json_with_comments(f.read())
+            access_log_cfg = (parsed.get("log") or {}).get("access", "")
+            for ib in parsed.get("inbounds", []):
+                if ib.get("protocol") == "dokodemo-door" or ib.get("tag") == "api":
+                    continue
+                total_inbounds += 1
+                if (ib.get("sniffing") or {}).get("enabled") is True:
+                    sniff_enabled += 1
+        except Exception:
+            pass
+
+    xray_active = "unknown"
+    if shutil.which("systemctl"):
+        proc = subprocess.run(["systemctl", "is-active", "xray"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        xray_active = (proc.stdout or "").strip() or "inactive"
+
+    entries = load_blocklist()
+    log_exists = os.path.isfile(ACCESS_LOG)
+    log_size = os.path.getsize(ACCESS_LOG) if log_exists else 0
+
+    return {
+        "xray_status": xray_active,
+        "config_path": XRAY_CONFIG,
+        "config_exists": config_exists,
+        "inbounds_total": total_inbounds,
+        "sniffing_enabled_count": sniff_enabled,
+        "sniffing_ready": (total_inbounds > 0 and sniff_enabled == total_inbounds),
+        "access_log_path": ACCESS_LOG,
+        "access_log_configured": access_log_cfg,
+        "access_log_exists": log_exists,
+        "access_log_size_bytes": log_size,
+        "logrotate_installed": os.path.isfile(LOGROTATE_FILE),
+        "blocked_rules_count": len(entries),
+        "registered_users_count": len(list_xray_users()),
+    }
+
+
+# ─── Subcommand Handlers ─────────────────────────────────────────────────────
+
+def cmd_init(args):
+    if not os.path.isfile(XRAY_CONFIG):
+        print(col(C_RED, f"[ERROR] File config Xray tidak ditemukan: {XRAY_CONFIG}"), file=sys.stderr)
+        return 1
+    with open(XRAY_CONFIG, "r", encoding="utf-8") as f:
+        text = f.read()
+
+    new_text, updated, already = ensure_sniffing_in_config_text(text)
+    entries = load_blocklist()
+    new_text = sync_blocklist_to_config_text(new_text, entries)
+
+    changed = (new_text != text)
+    if changed:
+        apply_xray_config(new_text, skip_reload=args.no_reload)
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if not os.path.isfile(BLOCKLIST_FILE):
+        save_blocklist(entries)
+
+    lr_ok = install_logrotate()
+
+    res = {
+        "ok": True,
+        "sniffing_added": updated,
+        "sniffing_already_enabled": already,
+        "config_changed": changed,
+        "logrotate_installed": lr_ok,
+        "blocked_rules_synced": len(entries),
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(col(C_GREEN, "[OK] Inisialisasi Site Control selesai."))
+        print(f"  Sniffing ditambahkan : {updated} inbound (sudah aktif sebelumnya: {already})")
+        print(f"  Aturan blokir disinkronkan : {len(entries)} domain")
+        print(f"  Logrotate Xray       : {'Terpasang' if lr_ok else 'Dilewati'}")
+    return 0
+
+
+def cmd_status(args):
+    st = get_status_dict()
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+    print(col(C_BOLD + C_WHITE, "  STATUS SITE CONTROL (MONITOR & BLOKIR MANUAL)"))
+    print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+    xray_c = col(C_GREEN, st["xray_status"]) if st["xray_status"] == "active" else col(C_RED, st["xray_status"])
+    sniff_c = col(C_GREEN, f"AKTIF ({st['sniffing_enabled_count']}/{st['inbounds_total']} inbound)") if st["sniffing_ready"] else col(C_YELLOW, f"BELUM LENGKAP ({st['sniffing_enabled_count']}/{st['inbounds_total']} inbound)")
+    print(f"  Xray Service     : {xray_c}")
+    print(f"  Domain Sniffing  : {sniff_c}")
+    print(f"  Access Log       : {st['access_log_path']} ({st['access_log_size_bytes'] // 1024} KB)")
+    print(f"  Logrotate        : {'Aktif' if st['logrotate_installed'] else 'Belum dipasang'}")
+    print(f"  Akun Xray        : {st['registered_users_count']} akun")
+    print(f"  Situs Diblokir   : {st['blocked_rules_count']} aturan manual")
+    if not st["sniffing_ready"]:
+        print()
+        print(col(C_YELLOW, "  [!] Jalankan 'Aktifkan Sniffing Domain' (menu 7) agar nama situs/domain terbaca akurat."))
+    return 0
+
+
+def cmd_users(args):
+    users = list_xray_users()
+    if args.json:
+        print(json.dumps({"users": users}, indent=2))
+        return 0
+    if not users:
+        print("Belum ada akun Xray terdaftar.")
+        return 0
+    for idx, u in enumerate(users, 1):
+        print(f"  [{idx:02d}] {u}")
+    return 0
+
+
+def cmd_list(args):
+    entries = load_blocklist()
+    if args.user:
+        entries = [e for e in entries if (e.get("scope") or "all").lower() == args.user.lower()]
+    if args.json:
+        print(json.dumps({"count": len(entries), "rules": entries}, indent=2))
+        return 0
+    if not entries:
+        print(col(C_YELLOW, "Belum ada situs yang diblokir secara manual."))
+        return 0
+    hdr = f"{'NO':<4} | {'DOMAIN / ATURAN':<30} | {'TARGET':<14} | {'CATATAN':<20} | {'DITAMBAHKAN'}"
+    print(col(C_CYAN, "-" * len(hdr)))
+    print(col(C_BOLD + C_WHITE, hdr))
+    print(col(C_CYAN, "-" * len(hdr)))
+    for i, item in enumerate(entries, 1):
+        scope = item.get("scope", "all")
+        scope_label = "SEMUA USER" if scope == "all" else f"user:{scope}"
+        dom = item.get("domain", item.get("rule", "-"))
+        note = item.get("note", "-") or "-"
+        created = item.get("created_at", "-")
+        print(f"{i:<4} | {col(C_RED, f'{clip(dom, 30):<30}')} | {col(C_YELLOW, f'{clip(scope_label, 14):<14}')} | {clip(note, 20):<20} | {col(C_DIM, created)}")
+    return 0
+
+
+def cmd_add(args):
+    try:
+        display_dom, rule_val = normalize_domain_input(args.domain)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(col(C_RED, f"[ERROR] {exc}"), file=sys.stderr)
+        return 1
+
+    scope = (args.user or "all").strip() or "all"
+    if scope.lower() == "all":
+        scope = "all"
+
+    entries = load_blocklist()
+    for item in entries:
+        if item.get("rule") == rule_val and (item.get("scope") or "all").lower() == scope.lower():
+            msg = f"Aturan blokir '{display_dom}' untuk '{scope}' sudah ada."
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}))
+            else:
+                print(col(C_YELLOW, f"[INFO] {msg}"))
+            return 0
+
+    next_id = max((int(e.get("id", 0)) for e in entries), default=0) + 1
+    new_entry = {
+        "id": next_id,
+        "domain": display_dom,
+        "rule": rule_val,
+        "scope": scope,
+        "note": (args.note or "").strip(),
+        "created_at": now_iso(),
+    }
+    entries.append(new_entry)
+
+    if os.path.isfile(XRAY_CONFIG):
+        with open(XRAY_CONFIG, "r", encoding="utf-8") as f:
+            text = f.read()
+        # Automatically ensure sniffing is on so domain blocking actually catches SNI/Host
+        text, _, _ = ensure_sniffing_in_config_text(text)
+        new_text = sync_blocklist_to_config_text(text, entries)
+        apply_xray_config(new_text, skip_reload=args.no_reload)
+
+    save_blocklist(entries)
+
+    if args.json:
+        print(json.dumps({"ok": True, "added": new_entry, "total": len(entries)}, indent=2))
+    else:
+        target_lbl = "SEMUA USER" if scope == "all" else f"user '{scope}'"
+        print(col(C_GREEN, f"[OK] Situs '{display_dom}' ({rule_val}) berhasil DIBLOKIR untuk {target_lbl}."))
+    return 0
+
+
+def cmd_remove(args):
+    entries = load_blocklist()
+    if not entries:
+        msg = "Daftar blokir masih kosong."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(col(C_YELLOW, f"[INFO] {msg}"))
+        return 1
+
+    target = args.target.strip()
+    scope_filter = (args.user or "").strip().lower()
+    removed = []
+    kept = []
+
+    # Support removing by 1-based list index, rule id, raw domain, or normalized domain
+    norm_rule = None
+    try:
+        _, norm_rule = normalize_domain_input(target)
+    except ValueError:
+        pass
+
+    idx_choice = int(target) if target.isdigit() else None
+
+    for i, item in enumerate(entries, 1):
+        item_scope = (item.get("scope") or "all").lower()
+        match = False
+        if idx_choice is not None and (i == idx_choice or int(item.get("id", -1)) == idx_choice):
+            if not scope_filter or item_scope == scope_filter:
+                match = True
+        elif item.get("domain", "").lower() == target.lower() or item.get("rule", "").lower() == target.lower() or (norm_rule and item.get("rule") == norm_rule):
+            if not scope_filter or item_scope == scope_filter:
+                match = True
+
+        if match:
+            removed.append(item)
+        else:
+            kept.append(item)
+
+    if not removed:
+        msg = f"Situs / nomor '{target}' tidak ditemukan di daftar blokir."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(col(C_RED, f"[ERROR] {msg}"), file=sys.stderr)
+        return 1
+
+    if os.path.isfile(XRAY_CONFIG):
+        with open(XRAY_CONFIG, "r", encoding="utf-8") as f:
+            text = f.read()
+        new_text = sync_blocklist_to_config_text(text, kept)
+        apply_xray_config(new_text, skip_reload=args.no_reload)
+
+    save_blocklist(kept)
+
+    if args.json:
+        print(json.dumps({"ok": True, "removed": removed, "total": len(kept)}, indent=2))
+    else:
+        for r in removed:
+            scope_lbl = "SEMUA USER" if r.get("scope", "all") == "all" else f"user '{r.get('scope')}'"
+            print(col(C_GREEN, f"[OK] Blokir situs '{r.get('domain')}' ({scope_lbl}) berhasil DIHAPUS."))
+    return 0
+
+
+def cmd_history(args):
+    if not os.path.isfile(ACCESS_LOG):
+        if args.json:
+            print(json.dumps({"events": [], "top": [], "warning": "access.log belum ditemukan"}))
+        else:
+            print(col(C_YELLOW, f"Log belum ditemukan: {ACCESS_LOG}"))
+        return 0
+
+    with open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore") as f:
+        lines = collections.deque(f, maxlen=args.scan)
+
+    events = []
+    for ln in lines:
+        ev = parse_access_line(ln)
+        if not ev:
+            continue
+        if matches_filter(ev, args.user, args.ip, args.blocked_only):
+            events.append(ev)
+
+    if args.top:
+        agg = {}
+        for ev in events:
+            key = (ev["user"], ev["host"], ev["status"])
+            rec = agg.get(key)
+            if not rec:
+                agg[key] = {
+                    "user": ev["user"],
+                    "host": ev["host"],
+                    "status": ev["status"],
+                    "count": 1,
+                    "ips": {ev["client_ip"]},
+                    "last_seen": ev["timestamp"],
+                }
+            else:
+                rec["count"] += 1
+                rec["ips"].add(ev["client_ip"])
+                rec["last_seen"] = ev["timestamp"]
+
+        ranked = sorted(agg.values(), key=lambda r: (-r["count"], r["host"]))[: args.limit]
+        for r in ranked:
+            r["ips"] = sorted(r["ips"])
+
+        if args.json:
+            print(json.dumps({"mode": "top", "total_events": len(events), "items": ranked}, indent=2))
+            return 0
+
+        if not ranked:
+            print(col(C_YELLOW, "Belum ada aktivitas situs yang cocok dengan filter."))
+            return 0
+
+        hdr = f"{'HIT':<6} | {'USER':<12} | {'IP CLIENT':<15} | {'SITUS / DOMAIN':<32} | {'STATUS':<7} | {'TERAKHIR'}"
+        print(col(C_CYAN, "-" * len(hdr)))
+        print(col(C_BOLD + C_WHITE, hdr))
+        print(col(C_CYAN, "-" * len(hdr)))
+        for r in ranked:
+            ip_disp = r["ips"][0] if len(r["ips"]) == 1 else f"{r['ips'][0]}(+{len(r['ips']) - 1})"
+            u_disp = f"{clip(r['user'], 12):<12}"
+            ip_col_txt = f"{clip(ip_disp, 15):<15}"
+            st_col = col(C_BOLD + C_RED, "BLOCKED") if r["status"] == "BLOCKED" else col(C_GREEN, "ALLOW  ")
+            host_col = col(C_RED, f"{clip(r['host'], 32):<32}") if r["status"] == "BLOCKED" else col(C_WHITE, f"{clip(r['host'], 32):<32}")
+            print(
+                f"{r['count']:<6} | {col(C_YELLOW, u_disp)} | "
+                f"{col(C_CYAN, ip_col_txt)} | {host_col} | {st_col} | {col(C_DIM, r['last_seen'])}"
+            )
+        return 0
+
+    # Recent visits (deduplicate consecutive identical visits within 2 seconds)
+    recent = []
+    seen_recent = {}
+    for ev in events:
+        key = (ev["user"], ev["client_ip"], ev["host"], ev["status"])
+        if seen_recent.get(key) == ev["timestamp"]:
+            continue
+        seen_recent[key] = ev["timestamp"]
+        recent.append(ev)
+
+    recent = recent[-args.limit:]
+    if args.json:
+        print(json.dumps({"mode": "recent", "total_events": len(events), "items": recent}, indent=2))
+        return 0
+
+    if not recent:
+        print(col(C_YELLOW, "Belum ada aktivitas situs yang cocok dengan filter."))
+        return 0
+
+    print_event_header()
+    for ev in recent:
+        print_event_row(ev)
+    return 0
+
+
+def cmd_live(args):
+    if not os.path.isfile(ACCESS_LOG):
+        print(col(C_YELLOW, f"Menunggu file log dibuat: {ACCESS_LOG}"))
+        while not os.path.isfile(ACCESS_LOG):
+            time.sleep(0.5)
+
+    filter_desc = []
+    if args.user:
+        filter_desc.append(f"user={args.user}")
+    if args.ip:
+        filter_desc.append(f"ip={args.ip}")
+    if args.blocked_only:
+        filter_desc.append("hanya BLOCKED")
+    f_label = ", ".join(filter_desc) if filter_desc else "SEMUA CLIENT"
+
+    print(col(C_BOLD + C_WHITE, f"  LIVE MONITOR SITUS CLIENT ({f_label})"))
+    print(col(C_DIM, "  Tekan Ctrl+C untuk berhenti dan kembali ke menu."))
+    print()
+    print_event_header()
+
+    last_seen = {}
+
+    def emit(ev):
+        if args.dedup_seconds > 0:
+            now_t = time.monotonic()
+            key = (ev["user"], ev["client_ip"], ev["host"], ev["status"])
+            prev = last_seen.get(key, 0.0)
+            if (now_t - prev) < args.dedup_seconds:
+                return
+            last_seen[key] = now_t
+            if len(last_seen) > 1000:
+                cutoff = now_t - max(10.0, args.dedup_seconds * 2)
+                for k in [k for k, v in last_seen.items() if v < cutoff]:
+                    del last_seen[k]
+        print_event_row(ev)
+        sys.stdout.flush()
+
+    # Show initial recent entries
+    if args.initial > 0:
+        with open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore") as f:
+            tail_lines = collections.deque(f, maxlen=500)
+        init_events = []
+        for ln in tail_lines:
+            ev = parse_access_line(ln)
+            if ev and matches_filter(ev, args.user, args.ip, args.blocked_only):
+                init_events.append(ev)
+        for ev in init_events[-args.initial:]:
+            print_event_row(ev)
+        sys.stdout.flush()
+
+    # Real-time tail loop with logrotate/truncation awareness
+    stop_flag = False
+
+    def _handle_sig(_sig, _frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    f = open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore")
+    try:
+        f.seek(0, os.SEEK_END)
+        cur_ino = os.fstat(f.fileno()).st_ino
+        while not stop_flag:
+            line = f.readline()
+            if line:
+                ev = parse_access_line(line)
+                if ev and matches_filter(ev, args.user, args.ip, args.blocked_only):
+                    emit(ev)
+                continue
+
+            # Check for truncation or rotation
+            try:
+                st = os.stat(ACCESS_LOG)
+                if st.st_ino != cur_ino:
+                    f.close()
+                    f = open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore")
+                    cur_ino = os.fstat(f.fileno()).st_ino
+                elif st.st_size < f.tell():
+                    f.seek(0)
+            except FileNotFoundError:
+                pass
+            time.sleep(0.2)
+    finally:
+        f.close()
+
+    print()
+    print(col(C_DIM, "  Live monitor dihentikan."))
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="site-control-ctl", description="PanelXray Site Control (Monitor & Manual Site Blocker)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_init = sub.add_parser("init", help="Aktifkan sniffing domain di Xray, siapkan blocklist & logrotate")
+    sp_init.add_argument("--no-reload", action="store_true", help="Jangan jalankan xray test / systemctl restart")
+    sp_init.add_argument("--json", action="store_true")
+    sp_init.set_defaults(func=cmd_init)
+
+    sp_st = sub.add_parser("status", help="Cek status sniffing, log, dan jumlah situs diblokir")
+    sp_st.add_argument("--json", action="store_true")
+    sp_st.set_defaults(func=cmd_status)
+
+    sp_u = sub.add_parser("users", help="Tampilkan daftar akun Xray")
+    sp_u.add_argument("--json", action="store_true")
+    sp_u.set_defaults(func=cmd_users)
+
+    sp_ls = sub.add_parser("list", help="Tampilkan daftar situs yang diblokir manual")
+    sp_ls.add_argument("--user", help="Filter aturan berdasarkan target user atau 'all'")
+    sp_ls.add_argument("--json", action="store_true")
+    sp_ls.set_defaults(func=cmd_list)
+
+    sp_add = sub.add_parser("add", help="Tambahkan situs ke daftar blokir manual")
+    sp_add.add_argument("domain", help="Domain / URL / prefix (contoh: tiktok.com atau keyword:judi)")
+    sp_add.add_argument("--user", default="all", help="Target user ('all' untuk semua user, atau username tertentu)")
+    sp_add.add_argument("--note", default="", help="Catatan opsional")
+    sp_add.add_argument("--no-reload", action="store_true")
+    sp_add.add_argument("--json", action="store_true")
+    sp_add.set_defaults(func=cmd_add)
+
+    sp_rm = sub.add_parser("remove", help="Hapus situs dari daftar blokir manual")
+    sp_rm.add_argument("target", help="Nomor urut, ID, atau nama domain yang ingin dihapus")
+    sp_rm.add_argument("--user", default="", help="Opsional: filter target user tertentu")
+    sp_rm.add_argument("--no-reload", action="store_true")
+    sp_rm.add_argument("--json", action="store_true")
+    sp_rm.set_defaults(func=cmd_remove)
+
+    sp_hist = sub.add_parser("history", help="Lihat riwayat atau top situs yang dikunjungi")
+    sp_hist.add_argument("--user", help="Filter berdasarkan username akun Xray")
+    sp_hist.add_argument("--ip", help="Filter berdasarkan IP client")
+    sp_hist.add_argument("--blocked-only", action="store_true", help="Hanya tampilkan akses yang diblokir")
+    sp_hist.add_argument("--top", action="store_true", help="Tampilkan ringkasan top situs terbanyak")
+    sp_hist.add_argument("--limit", type=int, default=40, help="Jumlah baris maksimal (default 40)")
+    sp_hist.add_argument("--scan", type=int, default=10000, help="Jumlah baris log terakhir yang dipindai")
+    sp_hist.add_argument("--json", action="store_true")
+    sp_hist.set_defaults(func=cmd_history)
+
+    sp_live = sub.add_parser("live", help="Pantau IP client & situs yang dikunjungi secara real-time")
+    sp_live.add_argument("--user", help="Filter berdasarkan username akun Xray")
+    sp_live.add_argument("--ip", help="Filter berdasarkan IP client")
+    sp_live.add_argument("--blocked-only", action="store_true", help="Hanya tampilkan akses yang diblokir")
+    sp_live.add_argument("--initial", type=int, default=15, help="Tampilkan N kunjungan terakhir saat mulai")
+    sp_live.add_argument("--dedup-seconds", type=float, default=2.0, help="Redam duplikasi request identik dalam N detik")
+    sp_live.set_defaults(func=cmd_live)
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        rc = args.func(args)
+        sys.exit(rc)
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(col(C_RED, f"[ERROR] {exc}"), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

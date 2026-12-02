@@ -1,0 +1,213 @@
+#!/bin/bash
+THEME_FILE="$(dirname "$0")/_theme.sh"
+if [[ ! -r "$THEME_FILE" && -r /usr/local/sbin/_theme.sh ]]; then
+  THEME_FILE="/usr/local/sbin/_theme.sh"
+fi
+if [[ -r "$THEME_FILE" ]]; then
+  . "$THEME_FILE"
+fi
+
+CTL_BIN="$(dirname "$0")/site-control-ctl"
+if [[ ! -x "$CTL_BIN" ]]; then
+  if command -v site-control-ctl >/dev/null 2>&1; then
+    CTL_BIN="$(command -v site-control-ctl)"
+  elif [[ -f /usr/local/sbin/site-control-ctl ]]; then
+    CTL_BIN="/usr/local/sbin/site-control-ctl"
+  fi
+fi
+
+run_ctl() {
+  if [[ -x "$CTL_BIN" ]]; then
+    "$CTL_BIN" "$@"
+  else
+    python3 "$CTL_BIN" "$@"
+  fi
+}
+
+pause_back() {
+  echo ""
+  read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke Menu Site Control..."
+  echo ""
+}
+
+pick_user_prompt() {
+  echo -e "\033[1;36mDaftar Akun Xray Terdaftar:\033[0m"
+  run_ctl users
+  echo ""
+}
+
+add_domains_batch() {
+  local scope="$1"
+  local raw_domains="$2"
+  local note="$3"
+  local cleaned item
+  cleaned="${raw_domains//,/ }"
+  for item in $cleaned; do
+    [[ -z "$item" ]] && continue
+    if [[ -n "$note" ]]; then
+      run_ctl add "$item" --user "$scope" --note "$note"
+    else
+      run_ctl add "$item" --user "$scope"
+    fi
+  done
+}
+
+while true; do
+  clear
+  panel_user="$(cat /usr/bin/user 2>/dev/null)"
+  [[ -z "$panel_user" ]] && panel_user="User"
+
+  status_json="$(run_ctl status --json 2>/dev/null || echo '{}')"
+  sniff_state="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("ON" if d.get("sniffing_ready") else "OFF")' "$status_json" 2>/dev/null || echo "OFF")"
+  block_count="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("blocked_rules_count", 0))' "$status_json" 2>/dev/null || echo "0")"
+
+  if declare -F thm_title >/dev/null; then
+    thm_title "MONITOR & BLOKIR SITUS (MANUAL)"
+    thm_welcome "$panel_user"
+    thm_section "STATUS RINGKAS"
+    thm_status_row "DOMAIN SNIFFING" "$sniff_state"
+    thm_info_row "SITUS DIBLOKIR" "${block_count} aturan manual"
+    thm_section "MONITORING REAL-TIME"
+    thm_menu_item 1 "Monitor Real-Time (Semua Client)"
+    thm_menu_item 2 "Monitor Real-Time (Filter User / IP)"
+    thm_menu_item 3 "Riwayat & Top Situs Dikunjungi"
+    thm_section "BLOKIR SITUS MANUAL"
+    thm_menu_item 4 "Blokir Situs (Semua User)"
+    thm_menu_item 5 "Blokir Situs (Khusus User Tertentu)"
+    thm_menu_item 6 "Lihat & Hapus Daftar Situs Diblokir"
+    thm_section "PENGATURAN & NAVIGASI"
+    thm_menu_item 7 "Cek Status & Aktifkan Sniffing Domain"
+    thm_menu_item 0 "Kembali Ke Menu Utama"
+    thm_footer
+  else
+    echo "=== MONITOR & BLOKIR SITUS (MANUAL) ==="
+    echo "Sniffing: $sniff_state | Situs Diblokir: $block_count"
+    echo "1) Monitor Real-Time (Semua Client)"
+    echo "2) Monitor Real-Time (Filter User / IP)"
+    echo "3) Riwayat & Top Situs Dikunjungi"
+    echo "4) Blokir Situs (Semua User)"
+    echo "5) Blokir Situs (Khusus User Tertentu)"
+    echo "6) Lihat & Hapus Daftar Situs Diblokir"
+    echo "7) Cek Status & Aktifkan Sniffing Domain"
+    echo "0) Kembali Ke Menu Utama"
+  fi
+
+  echo ""
+  if declare -F thm_prompt >/dev/null; then
+    thm_prompt "Pilih Menu [ 0 - 7 ] >>> "
+    read -r opt
+  else
+    read -rp "Pilih Menu [ 0 - 7 ] >>> " opt
+  fi
+  echo ""
+
+  case "$opt" in
+    1)
+      clear
+      if [[ "$sniff_state" != "ON" ]]; then
+        echo -e "\033[1;33m[!] Domain Sniffing belum aktif di semua inbound. Mengaktifkan otomatis...\033[0m"
+        run_ctl init || true
+        echo ""
+      fi
+      run_ctl live
+      pause_back
+      ;;
+    2)
+      clear
+      echo -e "\033[1;36m━━━ FILTER MONITOR REAL-TIME ━━━\033[0m"
+      pick_user_prompt
+      read -rp "Filter Username (kosongkan = semua)   : " f_user
+      read -rp "Filter IP Client (kosongkan = semua)  : " f_ip
+      read -rp "Hanya tampilkan yang BLOCKED? [y/N]   : " f_blk
+      cmd_args=(live)
+      [[ -n "$f_user" ]] && cmd_args+=(--user "$f_user")
+      [[ -n "$f_ip" ]] && cmd_args+=(--ip "$f_ip")
+      [[ "$f_blk" =~ ^[Yy]$ ]] && cmd_args+=(--blocked-only)
+      clear
+      run_ctl "${cmd_args[@]}"
+      pause_back
+      ;;
+    3)
+      clear
+      echo -e "\033[1;36m━━━ RIWAYAT & TOP SITUS DIKUNJUNGI ━━━\033[0m"
+      echo "  [1] Kunjungan Terakhir (Kronologis)"
+      echo "  [2] Top Situs Paling Sering Dikunjungi"
+      echo ""
+      read -rp "Pilih mode [1/2] (default 2)         : " h_mode
+      pick_user_prompt
+      read -rp "Filter Username (kosongkan = semua)  : " h_user
+      read -rp "Filter IP Client (kosongkan = semua) : " h_ip
+      read -rp "Hanya yang BLOCKED? [y/N]            : " h_blk
+      cmd_args=(history --limit 40)
+      [[ "$h_mode" != "1" ]] && cmd_args+=(--top)
+      [[ -n "$h_user" ]] && cmd_args+=(--user "$h_user")
+      [[ -n "$h_ip" ]] && cmd_args+=(--ip "$h_ip")
+      [[ "$h_blk" =~ ^[Yy]$ ]] && cmd_args+=(--blocked-only)
+      clear
+      run_ctl "${cmd_args[@]}"
+      pause_back
+      ;;
+    4)
+      clear
+      echo -e "\033[1;36m━━━ BLOKIR SITUS MANUAL (SEMUA USER) ━━━\033[0m"
+      echo "  Tips: Bisa masukkan 1 atau beberapa domain dipisah koma/spasi."
+      echo "  Contoh: tiktok.com  atau  tiktok.com, instagram.com"
+      echo "  Prefix opsional: keyword:kata  atau  full:sub.domain.com"
+      echo ""
+      read -rp "Masukkan situs yang ingin diblokir : " dom_in
+      if [[ -n "$dom_in" ]]; then
+        read -rp "Catatan (opsional, Enter skip)     : " note_in
+        echo ""
+        add_domains_batch "all" "$dom_in" "$note_in"
+      fi
+      pause_back
+      ;;
+    5)
+      clear
+      echo -e "\033[1;36m━━━ BLOKIR SITUS MANUAL (KHUSUS USER TERTENTU) ━━━\033[0m"
+      pick_user_prompt
+      read -rp "Masukkan Username target           : " target_u
+      if [[ -n "$target_u" ]]; then
+        echo ""
+        echo "  Contoh: tiktok.com  atau  tiktok.com, youtube.com"
+        read -rp "Masukkan situs yang ingin diblokir : " dom_in
+        if [[ -n "$dom_in" ]]; then
+          read -rp "Catatan (opsional, Enter skip)     : " note_in
+          echo ""
+          add_domains_batch "$target_u" "$dom_in" "$note_in"
+        fi
+      fi
+      pause_back
+      ;;
+    6)
+      clear
+      echo -e "\033[1;36m━━━ DAFTAR SITUS DIBLOKIR MANUAL ━━━\033[0m"
+      echo ""
+      run_ctl list
+      echo ""
+      read -rp "Ketik NOMOR atau DOMAIN untuk buka blokir (Enter untuk batal): " rm_target
+      if [[ -n "$rm_target" ]]; then
+        echo ""
+        run_ctl remove "$rm_target"
+      fi
+      pause_back
+      ;;
+    7)
+      clear
+      run_ctl status
+      echo ""
+      read -rp "Jalankan inisialisasi (aktifkan sniffing domain & logrotate)? [y/N]: " do_init
+      if [[ "$do_init" =~ ^[Yy]$ ]]; then
+        echo ""
+        run_ctl init
+      fi
+      pause_back
+      ;;
+    0)
+      clear
+      exec menu
+      ;;
+    *)
+      ;;
+  esac
+done
