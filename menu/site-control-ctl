@@ -262,36 +262,52 @@ def ensure_sniffing_in_config_text(text: str):
 
 
 def build_xray_block_rules(entries: list) -> list:
-    """Build compact Xray routing rules from manual blocklist entries."""
-    global_domains = []
-    user_domains = collections.defaultdict(list)
+    """Build compact Xray routing rules (domain, ip/geoip, port) from manual blocklist entries."""
+    buckets = collections.defaultdict(lambda: {"domain": [], "ip": [], "port": []})
 
     for item in entries:
-        rule_dom = item.get("rule", "").strip()
-        scope = (item.get("scope") or "all").strip()
-        if not rule_dom:
-            continue
+        rule_val = (item.get("rule") or "").strip()
+        scope = (item.get("scope") or "all").strip() or "all"
         if scope.lower() == "all":
-            if rule_dom not in global_domains:
-                global_domains.append(rule_dom)
+            scope = "all"
+        if not rule_val:
+            continue
+
+        b = buckets[scope]
+        rlc = rule_val.lower()
+        if rlc.startswith("ip:"):
+            val = rule_val[3:].strip()
+            if val and val not in b["ip"]:
+                b["ip"].append(val)
+        elif rlc.startswith("geoip:"):
+            if rule_val not in b["ip"]:
+                b["ip"].append(rule_val)
+        elif rlc.startswith("port:"):
+            for p_tok in rule_val[5:].split(","):
+                p_tok = p_tok.strip()
+                if p_tok and p_tok not in b["port"]:
+                    b["port"].append(p_tok)
         else:
-            if rule_dom not in user_domains[scope]:
-                user_domains[scope].append(rule_dom)
+            if rule_val not in b["domain"]:
+                b["domain"].append(rule_val)
 
     rules = []
-    if global_domains:
-        rules.append({
-            "type": "field",
-            "outboundTag": "blocked",
-            "domain": global_domains,
-        })
-    for user in sorted(user_domains.keys()):
-        rules.append({
-            "type": "field",
-            "outboundTag": "blocked",
-            "user": [user],
-            "domain": user_domains[user],
-        })
+    ordered_scopes = ["all"] + sorted(k for k in buckets.keys() if k != "all")
+    for scope in ordered_scopes:
+        if scope not in buckets:
+            continue
+        b = buckets[scope]
+        user_field = {} if scope == "all" else {"user": [scope]}
+
+        if b["domain"]:
+            r = {"type": "field", "outboundTag": "blocked", **user_field, "domain": b["domain"]}
+            rules.append(r)
+        if b["ip"]:
+            r = {"type": "field", "outboundTag": "blocked", **user_field, "ip": b["ip"]}
+            rules.append(r)
+        if b["port"]:
+            r = {"type": "field", "outboundTag": "blocked", **user_field, "port": ",".join(b["port"])}
+            rules.append(r)
     return rules
 
 
@@ -490,21 +506,111 @@ def save_blocklist(entries: list):
                 pass
 
 
+MANUAL_APP_PRESETS = {
+    "whatsapp": [
+        "geosite:whatsapp",
+        "domain:whatsapp.net",
+        "domain:whatsapp.com",
+        "domain:wa.me",
+        "port:5222",
+    ],
+    "whatsapp-full": [
+        "geosite:whatsapp",
+        "domain:whatsapp.net",
+        "domain:whatsapp.com",
+        "domain:wa.me",
+        "port:5222",
+        "geoip:facebook",
+    ],
+    "tiktok": [
+        "geosite:tiktok",
+        "domain:tiktok.com",
+        "domain:tiktokv.com",
+        "domain:tiktokcdn.com",
+        "domain:byteoversea.com",
+    ],
+    "instagram": [
+        "geosite:instagram",
+        "domain:instagram.com",
+        "domain:cdninstagram.com",
+    ],
+    "youtube": [
+        "geosite:youtube",
+        "domain:youtube.com",
+        "domain:youtu.be",
+        "domain:googlevideo.com",
+        "domain:ytimg.com",
+    ],
+    "facebook": [
+        "geosite:facebook",
+        "domain:facebook.com",
+        "domain:fbcdn.net",
+        "domain:fb.com",
+    ],
+    "telegram": [
+        "geosite:telegram",
+        "geoip:telegram",
+    ],
+}
+
+
+def expand_block_inputs(raw: str) -> list:
+    """Expand app:<name> or single rule input into list of raw rule tokens."""
+    s = (raw or "").strip()
+    slc = s.lower()
+    if slc.startswith("app:"):
+        app_key = slc[4:].strip()
+        if app_key not in MANUAL_APP_PRESETS:
+            avail = ", ".join(sorted(MANUAL_APP_PRESETS.keys()))
+            raise ValueError(f"Preset aplikasi '{app_key}' tidak dikenal. Tersedia: {avail}")
+        return list(MANUAL_APP_PRESETS[app_key])
+    if slc in MANUAL_APP_PRESETS:
+        return list(MANUAL_APP_PRESETS[slc])
+    return [s]
+
+
 def normalize_domain_input(raw: str):
-    """Normalize user input (URL or domain or prefix:val) into (display_domain, xray_rule_value)."""
+    """Normalize user input (domain, URL, IP/CIDR, port, geosite/geoip, or prefix:val) into (display, xray_rule_value)."""
     s = (raw or "").strip()
     if not s:
-        raise ValueError("Domain tidak boleh kosong.")
+        raise ValueError("Input blokir tidak boleh kosong.")
 
-    for prefix in ("domain:", "full:", "keyword:", "regexp:"):
-        if s.lower().startswith(prefix):
+    slc = s.lower()
+    # Explicit domain/geosite/geoip prefixes
+    for prefix in ("domain:", "full:", "keyword:", "regexp:", "geosite:", "geoip:"):
+        if slc.startswith(prefix):
             val = s[len(prefix):].strip().lower()
             if not val:
                 raise ValueError(f"Nilai setelah '{prefix}' tidak boleh kosong.")
-            if prefix in ("domain:", "full:") and (" " in val or "/" in val):
-                raise ValueError(f"Format domain tidak valid: {val}")
+            if prefix in ("domain:", "full:", "geosite:", "geoip:") and (" " in val or "/" in val):
+                raise ValueError(f"Format {prefix} tidak valid: {val}")
             display = val if prefix == "domain:" else f"{prefix}{val}"
             return display, f"{prefix}{val}"
+
+    # Explicit ip:<ip|cidr>
+    if slc.startswith("ip:"):
+        val = s[3:].strip()
+        try:
+            net = ipaddress.ip_network(val, strict=False)
+            norm = str(net.network_address) if ((net.version == 4 and net.prefixlen == 32) or (net.version == 6 and net.prefixlen == 128)) else str(net)
+        except ValueError:
+            raise ValueError(f"Format IP/CIDR tidak valid: '{val}'. Contoh: ip:157.240.0.0/16")
+        return f"ip:{norm}", f"ip:{norm}"
+
+    # Explicit port:<port|start-end>
+    if slc.startswith("port:"):
+        val = s[5:].strip()
+        if not re.match(r"^\d{1,5}(?:-\d{1,5})?$", val):
+            raise ValueError(f"Format port tidak valid: '{val}'. Contoh: port:5222")
+        return f"port:{val}", f"port:{val}"
+
+    # Bare IPv4 / IPv6 / CIDR without prefix (e.g. 91.108.56.188 or 157.240.0.0/16)
+    try:
+        net = ipaddress.ip_network(s, strict=False)
+        norm = str(net.network_address) if ((net.version == 4 and net.prefixlen == 32) or (net.version == 6 and net.prefixlen == 128)) else str(net)
+        return f"ip:{norm}", f"ip:{norm}"
+    except ValueError:
+        pass
 
     s = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", s)
     s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
@@ -518,7 +624,9 @@ def normalize_domain_input(raw: str):
         s = s[4:]
 
     if not s or "." not in s or not re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$", s):
-        raise ValueError(f"Format domain tidak valid: '{raw}'. Contoh: tiktok.com atau keyword:judi")
+        raise ValueError(
+            f"Format target tidak valid: '{raw}'. Contoh: tiktok.com, ip:157.240.0.0/16, port:5222, geosite:whatsapp, atau app:whatsapp"
+        )
 
     return s, f"domain:{s}"
 
@@ -810,7 +918,8 @@ def enrich_event_with_sniff(ev: dict, tracker: SniffDomainTracker) -> dict:
         dom, sniff_blk = tracker.resolve(ev["host"], ev["port"], ev["epoch"])
         if dom:
             ev["host"] = dom
-            if sniff_blk and ev["status"] != "BLOCKED":
+            # Only apply error.log block tag when access.log had no route tag; never override explicit [direct]
+            if sniff_blk and ev.get("route", "-") == "-" and ev["status"] != "BLOCKED":
                 ev["status"] = "BLOCKED"
     return ev
 
@@ -1023,7 +1132,8 @@ def cmd_list(args):
 
 def cmd_add(args):
     try:
-        display_dom, rule_val = normalize_domain_input(args.domain)
+        expanded_tokens = expand_block_inputs(args.domain)
+        parsed_targets = [normalize_domain_input(tok) for tok in expanded_tokens]
     except ValueError as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}))
@@ -1036,25 +1146,36 @@ def cmd_add(args):
         scope = "all"
 
     entries = load_blocklist()
-    for item in entries:
-        if item.get("rule") == rule_val and (item.get("scope") or "all").lower() == scope.lower():
-            msg = f"Aturan blokir '{display_dom}' untuk '{scope}' sudah ada."
-            if args.json:
-                print(json.dumps({"ok": False, "error": msg}))
-            else:
-                print(col(C_YELLOW, f"[INFO] {msg}"))
-            return 0
+    added_items = []
+    skipped_items = []
 
-    next_id = max((int(e.get("id", 0)) for e in entries), default=0) + 1
-    new_entry = {
-        "id": next_id,
-        "domain": display_dom,
-        "rule": rule_val,
-        "scope": scope,
-        "note": (args.note or "").strip(),
-        "created_at": now_iso(),
-    }
-    entries.append(new_entry)
+    for display_dom, rule_val in parsed_targets:
+        exists = any(
+            item.get("rule") == rule_val and (item.get("scope") or "all").lower() == scope.lower()
+            for item in entries
+        )
+        if exists:
+            skipped_items.append(display_dom)
+            continue
+        next_id = max((int(e.get("id", 0)) for e in entries), default=0) + 1
+        new_entry = {
+            "id": next_id,
+            "domain": display_dom,
+            "rule": rule_val,
+            "scope": scope,
+            "note": (args.note or "").strip(),
+            "created_at": now_iso(),
+        }
+        entries.append(new_entry)
+        added_items.append(new_entry)
+
+    if not added_items:
+        msg = f"Aturan blokir ({', '.join(skipped_items)}) untuk '{scope}' sudah ada."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(col(C_YELLOW, f"[INFO] {msg}"))
+        return 0
 
     if os.path.isfile(XRAY_CONFIG):
         with open(XRAY_CONFIG, "r", encoding="utf-8") as f:
@@ -1067,10 +1188,19 @@ def cmd_add(args):
     save_blocklist(entries)
 
     if args.json:
-        print(json.dumps({"ok": True, "added": new_entry, "total": len(entries)}, indent=2))
+        print(json.dumps({
+            "ok": True,
+            "added": added_items[0] if len(added_items) == 1 else added_items,
+            "added_list": added_items,
+            "skipped": skipped_items,
+            "total": len(entries),
+        }, indent=2))
     else:
         target_lbl = "SEMUA USER" if scope == "all" else f"user '{scope}'"
-        print(col(C_GREEN, f"[OK] Situs '{display_dom}' ({rule_val}) berhasil DIBLOKIR untuk {target_lbl}."))
+        for it in added_items:
+            print(col(C_GREEN, f"[OK] '{it['domain']}' ({it['rule']}) berhasil DIBLOKIR untuk {target_lbl}."))
+        if skipped_items:
+            print(col(C_DIM, f"  (Dilewati karena sudah ada: {', '.join(skipped_items)})"))
     return 0
 
 
@@ -2270,11 +2400,11 @@ def render_watch_frame(
     ip_lim_s = str(ip_lim) if ip_lim > 0 else "∞"
     ip_cnt_col = C_YELLOW if (ip_cnt > 1 or (ip_lim > 0 and ip_cnt > ip_lim)) else C_WHITE
 
-    c1_w = max(28, int(inner * 0.38))
-    c2_w = max(24, int(inner * 0.34))
+    c1_w = max(27, int(inner * 0.36))
+    c2_w = max(28, int(inner * 0.36))
 
     user_cell = kv("User", f"{col(C_BOLD + C_YELLOW, '@' + acct['username'])} {col(C_CYAN, '(' + proto_lbl + ')')}", 7)
-    acct_cell = kv("Akun", f"{acct_st} {col(C_DIM, '(Exp ' + acct['expiry'] + ')')}", 7)
+    acct_cell = kv("Akun", f"{acct_st} {col(C_DIM, '(' + acct['expiry'] + ')')}", 7)
     ip_cell = kv("IP Aktif", col(C_BOLD + ip_cnt_col, f"{ip_cnt}/{ip_lim_s}"), 9)
 
     dur_txt = fmt_duration(sess["connected_seconds"])
@@ -2298,7 +2428,7 @@ def render_watch_frame(
     else:
         q_disp = f"{col(C_WHITE, fmt_bytes(qused))} / Unlimited"
     q_cell = kv("Kuota", q_disp, 7)
-    hit_cell = kv("Request", f"{col(C_WHITE, str(sess['total_hits']))} ({col(C_RED if sess['blocked_hits'] else C_DIM, str(sess['blocked_hits']) + ' blokir')})", 9)
+    hit_cell = kv("Request", f"{col(C_WHITE, str(sess['total_hits']))} ({col(C_RED if sess['blocked_hits'] else C_DIM, str(sess['blocked_hits']) + ' blk')})", 9)
 
     if w >= 92:
         lines.append(box_row("  " + pad_vis(user_cell, c1_w) + pad_vis(acct_cell, c2_w) + ip_cell))
@@ -2337,7 +2467,7 @@ def render_watch_frame(
             r_loc_l = kv("Lokasi", col(C_WHITE, clip(f"{intel['city']}, {intel['region']} ({intel['country_code']})", col_left_w - 16)), 11)
             r_loc_r = kv("Timezone", col(C_DIM, intel["timezone"]), 11)
             r_typ_l = kv("Tipe Akses", col(C_ACCENT, intel["connection_type"]), 11)
-            r_typ_r = kv("Flags", f"Mobile:{mob_c} · Proxy:{proxy_c} · DC:{host_c}", 11)
+            r_typ_r = kv("Flags", f"Mob:{mob_c} · Proxy:{proxy_c} · DC:{host_c}", 11)
 
             if w >= 88:
                 lines.append(box_row("  " + pad_vis(r_ip_l, col_left_w) + r_ip_r))
@@ -2652,11 +2782,14 @@ def cmd_watch(args):
                 if len(recent_unique) >= 12:
                     break
             if recent_unique:
-                print(col(C_DIM, "  Situs terbaru dari live feed:"))
+                print(col(C_DIM, "  Situs/IP terbaru dari live feed:"))
                 for idx, h in enumerate(recent_unique, 1):
                     print(f"    [{idx:02d}] {h}")
                 print()
-            raw = input("  Ketik NOMOR di atas atau NAMA DOMAIN (Enter = batal): ").strip()
+            print(col(C_DIM, "  Preset aplikasi penuh: whatsapp, whatsapp-full (termasuk IP Meta), tiktok, instagram, telegram, youtube, facebook"))
+            print(col(C_DIM, "  Atau ketik domain (tiktok.com), IP/CIDR (157.240.0.0/16), port (port:5222), atau geosite:nama"))
+            print()
+            raw = input("  Ketik NOMOR, DOMAIN, IP, PORT, atau NAMA APLIKASI (Enter = batal): ").strip()
             if not raw:
                 return
             if raw.isdigit() and 1 <= int(raw) <= len(recent_unique):

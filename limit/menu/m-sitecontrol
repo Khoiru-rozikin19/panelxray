@@ -202,12 +202,12 @@ while true; do
       ;;
     6)
       clear
-      echo -e "\033[1;36m━━━ BLOKIR SITUS MANUAL (SEMUA USER) ━━━\033[0m"
-      echo "  Tips: Bisa masukkan 1 atau beberapa domain dipisah koma/spasi."
-      echo "  Contoh: tiktok.com  atau  tiktok.com, instagram.com"
-      echo "  Prefix opsional: keyword:kata  atau  full:sub.domain.com"
+      echo -e "\033[1;36m━━━ BLOKIR SITUS / APLIKASI MANUAL (SEMUA USER) ━━━\033[0m"
+      echo "  - Domain/URL   : tiktok.com  atau  tiktok.com, instagram.com"
+      echo "  - Preset App   : whatsapp, whatsapp-full, tiktok, instagram, telegram, youtube, facebook"
+      echo "  - Lanjutan     : geosite:whatsapp  |  ip:157.240.0.0/16  |  port:5222  |  keyword:kata"
       echo ""
-      read -rp "Masukkan situs yang ingin diblokir : " dom_in
+      read -rp "Masukkan target blokir             : " dom_in
       if [[ -n "$dom_in" ]]; then
         read -rp "Catatan (opsional, Enter skip)     : " note_in
         echo ""
@@ -217,15 +217,17 @@ while true; do
       ;;
     7)
       clear
-      echo -e "\033[1;36m━━━ BLOKIR SITUS MANUAL (KHUSUS USER TERTENTU) ━━━\033[0m"
+      echo -e "\033[1;36m━━━ BLOKIR SITUS / APLIKASI MANUAL (KHUSUS USER) ━━━\033[0m"
       pick_user_prompt
       read -rp "Pilih NOMOR atau Username target   : " target_u_raw
       if [[ -n "$target_u_raw" ]]; then
         target_u="$(resolve_user_selection "$target_u_raw")"
         echo ""
         echo "  Target: @${target_u}"
-        echo "  Contoh: tiktok.com  atau  tiktok.com, youtube.com"
-        read -rp "Masukkan situs yang ingin diblokir : " dom_in
+        echo "  - Domain/URL   : tiktok.com  atau  whatsapp.net"
+        echo "  - Preset App   : whatsapp, whatsapp-full, tiktok, instagram, telegram, youtube, facebook"
+        echo "  - Lanjutan     : geosite:whatsapp  |  ip:157.240.0.0/16  |  port:5222"
+        read -rp "Masukkan target blokir             : " dom_in
         if [[ -n "$dom_in" ]]; then
           read -rp "Catatan (opsional, Enter skip)     : " note_in
           echo ""
