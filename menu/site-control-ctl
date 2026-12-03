@@ -1856,6 +1856,7 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
             "last_seen_epoch": None,
             "last_seen_str": "-",
             "last_seen_ago_seconds": None,
+            "today_prior_seconds": 0,
             "today_active_seconds": 0,
             "active_ips": [],
             "ip_stats": {},
@@ -1865,15 +1866,22 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
             "blocked_hits": 0,
         }
 
-    # Walk backwards to find contiguous current/latest session (idle gap <= 15 minutes = 900s)
-    IDLE_GAP = 900.0
+    # Session timeouts:
+    # - ONLINE  : activity (access.log or live traffic bytes) within last 30s
+    # - IDLE    : 30s..120s without activity (timers immediately pause/freeze at last activity!)
+    # - OFFLINE : >120s without activity
+    # - SESSION_SPLIT_GAP : >300s (5 min) gap starts a new session
+    ONLINE_TIMEOUT = 30.0
+    OFFLINE_TIMEOUT = 120.0
+    SESSION_SPLIT_GAP = 300.0
+
     last_ev = events[-1]
     last_epoch = last_ev["epoch"]
     last_ago = max(0.0, now_ts - last_epoch)
 
-    if last_ago <= 300.0:
+    if last_ago <= ONLINE_TIMEOUT:
         online_status = "ONLINE"
-    elif last_ago <= IDLE_GAP:
+    elif last_ago <= OFFLINE_TIMEOUT:
         online_status = "IDLE"
     else:
         online_status = "OFFLINE"
@@ -1881,32 +1889,41 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
     session_start_idx = len(events) - 1
     while session_start_idx > 0:
         gap = events[session_start_idx]["epoch"] - events[session_start_idx - 1]["epoch"]
-        if gap > IDLE_GAP:
+        if gap > SESSION_SPLIT_GAP:
             break
         session_start_idx -= 1
 
     session_start_epoch = events[session_start_idx]["epoch"]
     session_start_str = events[session_start_idx]["time"]
-    if online_status in ("ONLINE", "IDLE"):
+    if online_status == "ONLINE":
         connected_seconds = max(0, int(now_ts - session_start_epoch))
     else:
+        # Freeze at exact last activity timestamp so disconnected time is NEVER counted
         connected_seconds = max(0, int(last_epoch - session_start_epoch))
 
-    # Calculate total active time today across contiguous sessions
+    # Calculate total active time today across contiguous sessions (prior sessions + current session)
     today_epochs = [e["epoch"] for e in events if e["date"] == today_str]
+    today_prior_seconds = 0.0
     today_active = 0.0
     if today_epochs:
+        segments = []
         seg_start = today_epochs[0]
         seg_prev = today_epochs[0]
         for ep in today_epochs[1:]:
-            if (ep - seg_prev) > IDLE_GAP:
-                today_active += max(60.0, seg_prev - seg_start)
+            if (ep - seg_prev) > SESSION_SPLIT_GAP:
+                segments.append((seg_start, seg_prev))
                 seg_start = ep
             seg_prev = ep
+        segments.append((seg_start, seg_prev))
+
+        for s_start, s_end in segments[:-1]:
+            today_prior_seconds += max(1.0, s_end - s_start)
+
+        cur_start, cur_end = segments[-1]
         if online_status == "ONLINE":
-            today_active += max(1.0, now_ts - seg_start)
+            today_active = today_prior_seconds + max(1.0, now_ts - cur_start)
         else:
-            today_active += max(60.0, seg_prev - seg_start)
+            today_active = today_prior_seconds + max(1.0, cur_end - cur_start)
 
     # Active IPs (within current session or last 30 min) and all IP stats
     ip_stats = {}
@@ -1967,6 +1984,7 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
         "last_seen_epoch": last_epoch,
         "last_seen_str": last_ev["timestamp"],
         "last_seen_ago_seconds": int(last_ago),
+        "today_prior_seconds": int(today_prior_seconds),
         "today_active_seconds": int(today_active),
         "active_ips": active_ips,
         "all_ips": all_ips_ordered,
@@ -2558,6 +2576,22 @@ def cmd_watch(args):
         finally:
             enter_tui()
 
+    def mark_user_activity(ev_epoch: float, ev_time: str, ev_timestamp: str):
+        """Record real activity; if previous state was OFFLINE (>2 min idle), archive old session into today_prior_seconds and start a fresh session."""
+        prev_last = sess["last_seen_epoch"]
+        if sess["session_start_epoch"] is None:
+            sess["session_start_epoch"] = ev_epoch
+            sess["session_start_str"] = ev_time
+        elif prev_last is not None and (ev_epoch - prev_last) > 120.0:
+            # Previous session ended; fold its duration into today_prior_seconds and start a fresh session
+            prev_dur = max(0, int(prev_last - sess["session_start_epoch"]))
+            sess["today_prior_seconds"] = sess.get("today_prior_seconds", 0) + prev_dur
+            sess["session_start_epoch"] = ev_epoch
+            sess["session_start_str"] = ev_time
+        sess["last_seen_epoch"] = ev_epoch
+        sess["last_seen_str"] = ev_timestamp
+        sess["online_status"] = "ONLINE"
+
     def ingest_event(ev):
         nonlocal tick_hits
         enrich_event_with_sniff(ev, tracker)
@@ -2566,12 +2600,7 @@ def cmd_watch(args):
         sess["total_hits"] += 1
         if ev["status"] == "BLOCKED":
             sess["blocked_hits"] += 1
-        sess["last_seen_epoch"] = ev["epoch"]
-        sess["last_seen_str"] = ev["timestamp"]
-        sess["online_status"] = "ONLINE"
-        if sess["session_start_epoch"] is None:
-            sess["session_start_epoch"] = ev["epoch"]
-            sess["session_start_str"] = ev["time"]
+        mark_user_activity(ev["epoch"], ev["time"], ev["timestamp"])
         if ev["client_ip"] not in sess["active_ips"]:
             sess["active_ips"].insert(0, ev["client_ip"])
             ensure_ip_intel_async([ev["client_ip"]])
@@ -2620,13 +2649,17 @@ def cmd_watch(args):
                         break
                     if u_lc not in aline.lower():
                         continue
-                    ev = parse_access_line(aline, show_dns=show_dns)
-                    if not ev or ev["user"].lower() != u_lc:
+                    # Parse with show_dns=True first so background DNS keepalives still count as online activity
+                    ev_any = parse_access_line(aline, show_dns=True)
+                    if not ev_any or ev_any["user"].lower() != u_lc:
                         continue
-                    if not is_ip_addr(ev["host"]):
-                        ingest_event(ev)
+                    mark_user_activity(ev_any["epoch"], ev_any["time"], ev_any["timestamp"])
+                    if not show_dns and ev_any["port"] == "53":
+                        continue
+                    if not is_ip_addr(ev_any["host"]):
+                        ingest_event(ev_any)
                     else:
-                        pending.append((time.monotonic(), ev))
+                        pending.append((time.monotonic(), ev_any))
 
             # 3. Flush pending IP events once sniffed domain arrives or 0.25s elapsed
             now_m = time.monotonic()
@@ -2667,20 +2700,31 @@ def cmd_watch(args):
                 acct["live_downlink_bytes"] = cur_down
                 acct["quota_used_bytes"] = saved_q + cur_up + cur_down
 
-                # Tick connected duration & online status live
+                # Live traffic bytes (> 0 B/s) prove the tunnel is actively transferring data (e.g. YouTube streaming)
                 now_wall = time.time()
+                if (d_up + d_down) > 0:
+                    now_dt_live = datetime.datetime.now()
+                    mark_user_activity(now_wall, now_dt_live.strftime("%H:%M:%S"), now_dt_live.strftime("%Y/%m/%d %H:%M:%S"))
+
+                # Tick connected duration ONLY while ONLINE (<= 30s since last traffic); freeze immediately on IDLE/OFFLINE
                 if sess["last_seen_epoch"] is not None:
                     ago = max(0.0, now_wall - sess["last_seen_epoch"])
                     sess["last_seen_ago_seconds"] = int(ago)
-                    if ago <= 300.0:
+                    if ago <= 30.0:
                         sess["online_status"] = "ONLINE"
-                    elif ago <= 900.0:
+                    elif ago <= 120.0:
                         sess["online_status"] = "IDLE"
                     else:
                         sess["online_status"] = "OFFLINE"
-                    if sess["online_status"] in ("ONLINE", "IDLE") and sess["session_start_epoch"] is not None:
-                        sess["connected_seconds"] = max(0, int(now_wall - sess["session_start_epoch"]))
-                        sess["today_active_seconds"] += 1 if sess["online_status"] == "ONLINE" else 0
+
+                    if sess["session_start_epoch"] is not None:
+                        if sess["online_status"] == "ONLINE":
+                            cur_dur = max(0, int(now_wall - sess["session_start_epoch"]))
+                        else:
+                            # Freeze exact duration at last real traffic moment (never count disconnected time!)
+                            cur_dur = max(0, int(sess["last_seen_epoch"] - sess["session_start_epoch"]))
+                        sess["connected_seconds"] = cur_dur
+                        sess["today_active_seconds"] = sess.get("today_prior_seconds", 0) + cur_dur
 
                 # Sparkline uses combined speed KB/s + request hits so pulse always feels alive
                 pulse_val = int((dl_bps + ul_bps) / 1024.0) + (tick_hits * 4)
