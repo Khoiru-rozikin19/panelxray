@@ -14,20 +14,35 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
+
+try:
+    import termios
+    import tty
+    HAS_TERMIOS = True
+except ImportError:
+    HAS_TERMIOS = False
 
 XRAY_CONFIG = os.environ.get("SITE_CONTROL_XRAY_CONFIG", "/etc/xray/config.json")
 ACCESS_LOG = os.environ.get("SITE_CONTROL_ACCESS_LOG", "/var/log/xray/access.log")
 ERROR_LOG = os.environ.get("SITE_CONTROL_ERROR_LOG", "/var/log/xray/error.log")
 STATE_DIR = os.environ.get("SITE_CONTROL_STATE_DIR", "/etc/kyt/site-control")
 BLOCKLIST_FILE = os.path.join(STATE_DIR, "blocklist.json")
+IP_CACHE_FILE = os.path.join(STATE_DIR, "ip-cache.json")
+SCAMALYTICS_CONF = os.path.join(STATE_DIR, "scamalytics.conf")
 LOGROTATE_FILE = os.environ.get("SITE_CONTROL_LOGROTATE_FILE", "/etc/logrotate.d/xray-site-control")
 XRAY_BIN = os.environ.get("SITE_CONTROL_XRAY_BIN", "/usr/local/bin/xray")
+XRAY_API_SERVER = os.environ.get("SITE_CONTROL_XRAY_API", "127.0.0.1:10000")
+ETC_ROOT = os.environ.get("SITE_CONTROL_ETC_ROOT", "/etc")
 
 BEGIN_MARKER = "#BEGIN_SITE_CONTROL_RULES"
 END_MARKER = "#END_SITE_CONTROL_RULES"
@@ -1376,6 +1391,1381 @@ def cmd_live(args):
     return 0
 
 
+# ─── IP Intelligence (Scamalytics-Style) + Quota & Session Analytics ─────────
+
+SERVICES_META = (
+    ("vmess", "###", "suspws", "unsuspws"),
+    ("vless", "#&", "suspvless", "unsuspvless"),
+    ("trojan", "#!", "susptr", "unsusptr"),
+    ("shadowsocks", "#!#", "suspss", "unsuspss"),
+)
+
+ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+IP_CACHE_TTL = 86400  # 24 jam
+_IP_CACHE_LOCK = threading.Lock()
+
+
+def vis_len(s: str) -> int:
+    return len(ANSI_STRIP_RE.sub("", s))
+
+
+def pad_vis(s: str, width: int) -> str:
+    vl = vis_len(s)
+    if vl >= width:
+        return s
+    return s + (" " * (width - vl))
+
+
+def fmt_bytes(b: int) -> str:
+    try:
+        v = float(b)
+    except Exception:
+        return "0 B"
+    if v <= 0:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    idx = 0
+    while v >= 1024.0 and idx < len(units) - 1:
+        v /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(v)} B"
+    if v >= 100:
+        return f"{v:.1f} {units[idx]}"
+    return f"{v:.2f} {units[idx]}"
+
+
+def fmt_speed(bps: float) -> str:
+    if bps <= 0:
+        return "0 B/s"
+    return f"{fmt_bytes(int(bps))}/s"
+
+
+def fmt_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m, sec = divmod(rem, 60)
+    if d > 0:
+        return f"{d}h {h:02d}j {m:02d}m {sec:02d}d"
+    if h > 0:
+        return f"{h:02d}j {m:02d}m {sec:02d}d"
+    if m > 0:
+        return f"{m:02d}m {sec:02d}d"
+    return f"{sec} detik"
+
+
+def fmt_ago(seconds: float) -> str:
+    if seconds is None or seconds < 0:
+        return "-"
+    s = int(seconds)
+    if s < 60:
+        return f"{s}d lalu"
+    if s < 3600:
+        return f"{s // 60}m {s % 60}d lalu"
+    if s < 86400:
+        return f"{s // 3600}j {(s % 3600) // 60}m lalu"
+    return f"{s // 86400} hari lalu"
+
+
+def read_int_file(path: str) -> int:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read().strip()
+        return int(raw) if raw.isdigit() else 0
+    except Exception:
+        return 0
+
+
+def _load_ip_cache() -> dict:
+    if not os.path.isfile(IP_CACHE_FILE):
+        return {}
+    try:
+        with open(IP_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_ip_cache(cache: dict):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        # Keep cache size bounded
+        if len(cache) > 500:
+            items = sorted(cache.items(), key=lambda kv: kv[1].get("_cached_at", 0))[-400:]
+            cache = dict(items)
+        fd, tmp = tempfile.mkstemp(prefix=".ipcache-", suffix=".json", dir=STATE_DIR)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+        os.replace(tmp, IP_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def _read_scamalytics_api_template() -> str:
+    if not os.path.isfile(SCAMALYTICS_CONF):
+        return ""
+    try:
+        with open(SCAMALYTICS_CONF, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                if ln.startswith("SCAMALYTICS_API_URL="):
+                    return ln.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return ""
+
+
+def _http_get_json(url: str, timeout: float = 4.0) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "PanelXray-SiteControl/2.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _compute_risk_assessment(info: dict):
+    """Compute transparent 0-100 risk score and connection type from IP intel signals."""
+    if info.get("official_scamalytics_score") is not None:
+        score = int(max(0, min(100, info["official_scamalytics_score"])))
+    else:
+        score = 10 if info.get("mobile") else 5
+        if info.get("hosting"):
+            score += 38
+        if info.get("proxy"):
+            score += 45
+        if info.get("hosting") and not info.get("reverse"):
+            score += 7
+        score = max(0, min(100, score))
+
+    if score >= 65:
+        level = "HIGH"
+    elif score >= 30:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+
+    if info.get("proxy"):
+        conn_type = "Proxy / VPN / Anonymizer"
+    elif info.get("hosting"):
+        conn_type = "Datacenter / Hosting"
+    elif info.get("mobile"):
+        conn_type = "Seluler / Mobile ISP"
+    else:
+        conn_type = "Residential / Fixed ISP"
+
+    info["risk_score"] = score
+    info["risk_level"] = level
+    info["connection_type"] = conn_type
+    return info
+
+
+def lookup_ip_intel(ip: str, refresh: bool = False, offline_only: bool = False) -> dict:
+    ip = (ip or "").strip("[]")
+    base = {
+        "ip": ip,
+        "country": "-",
+        "country_code": "-",
+        "region": "-",
+        "city": "-",
+        "zip": "-",
+        "lat": None,
+        "lon": None,
+        "timezone": "-",
+        "isp": "-",
+        "org": "-",
+        "asn": "-",
+        "asname": "-",
+        "reverse": "-",
+        "mobile": False,
+        "proxy": False,
+        "hosting": False,
+        "risk_score": 0,
+        "risk_level": "LOW",
+        "connection_type": "Unknown",
+        "source": "none",
+        "official_scamalytics_score": None,
+    }
+    if not ip:
+        return base
+
+    try:
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+            base.update({
+                "isp": "Local / Private Network",
+                "org": "LAN",
+                "connection_type": "Jaringan Lokal (Private IP)",
+                "source": "local",
+            })
+            return base
+    except ValueError:
+        return base
+
+    now_ts = time.time()
+    with _IP_CACHE_LOCK:
+        cache = _load_ip_cache()
+        cached = cache.get(ip)
+        if cached and not refresh and (now_ts - cached.get("_cached_at", 0)) < IP_CACHE_TTL:
+            out = dict(base)
+            out.update({k: v for k, v in cached.items() if not k.startswith("_")})
+            return out
+
+    if offline_only:
+        base["source"] = "loading"
+        return base
+
+    fetched = False
+    # 1. Primary: ip-api.com (rich Scamalytics-like fields: mobile, proxy, hosting, reverse, ASN, ISP, Org)
+    try:
+        url = (
+            f"http://ip-api.com/json/{ip}"
+            "?fields=status,message,country,countryCode,regionName,city,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting,query"
+        )
+        d = _http_get_json(url, timeout=4.0)
+        if d.get("status") == "success":
+            as_raw = str(d.get("as") or "")
+            asn = as_raw.split()[0] if as_raw else "-"
+            base.update({
+                "country": d.get("country") or "-",
+                "country_code": d.get("countryCode") or "-",
+                "region": d.get("regionName") or "-",
+                "city": d.get("city") or "-",
+                "zip": d.get("zip") or "-",
+                "lat": d.get("lat"),
+                "lon": d.get("lon"),
+                "timezone": d.get("timezone") or "-",
+                "isp": d.get("isp") or "-",
+                "org": d.get("org") or d.get("isp") or "-",
+                "asn": asn,
+                "asname": d.get("asname") or as_raw or "-",
+                "reverse": d.get("reverse") or "-",
+                "mobile": bool(d.get("mobile")),
+                "proxy": bool(d.get("proxy")),
+                "hosting": bool(d.get("hosting")),
+                "source": "ip-api.com",
+            })
+            fetched = True
+    except Exception:
+        pass
+
+    # 2. Fallback: ipwho.is
+    if not fetched:
+        try:
+            d = _http_get_json(f"https://ipwho.is/{ip}", timeout=4.0)
+            if d.get("success") is True:
+                conn = d.get("connection") or {}
+                tz = d.get("timezone") or {}
+                asn_num = conn.get("asn")
+                base.update({
+                    "country": d.get("country") or "-",
+                    "country_code": d.get("country_code") or "-",
+                    "region": d.get("region") or "-",
+                    "city": d.get("city") or "-",
+                    "zip": d.get("postal") or "-",
+                    "lat": d.get("latitude"),
+                    "lon": d.get("longitude"),
+                    "timezone": tz.get("id") if isinstance(tz, dict) else "-",
+                    "isp": conn.get("isp") or "-",
+                    "org": conn.get("org") or conn.get("isp") or "-",
+                    "asn": f"AS{asn_num}" if asn_num else "-",
+                    "asname": conn.get("domain") or "-",
+                    "reverse": "-",
+                    "source": "ipwho.is",
+                })
+                fetched = True
+        except Exception:
+            pass
+
+    # 3. Optional official Scamalytics API enrichment if user configured scamalytics.conf
+    scam_tpl = _read_scamalytics_api_template()
+    if scam_tpl:
+        try:
+            scam_url = scam_tpl.replace("{ip}", ip) if "{ip}" in scam_tpl else f"{scam_tpl}&ip={ip}"
+            sd = _http_get_json(scam_url, timeout=4.0)
+            sc = sd.get("score")
+            if sc is None and isinstance(sd.get("scamalytics"), dict):
+                sc = sd["scamalytics"].get("scamalytics_score")
+            if sc is not None:
+                base["official_scamalytics_score"] = int(sc)
+                base["source"] = f"{base['source']}+scamalytics"
+        except Exception:
+            pass
+
+    _compute_risk_assessment(base)
+
+    if fetched:
+        with _IP_CACHE_LOCK:
+            cache = _load_ip_cache()
+            entry = dict(base)
+            entry["_cached_at"] = now_ts
+            cache[ip] = entry
+            _save_ip_cache(cache)
+
+    return base
+
+
+def query_xray_user_traffic(username: str):
+    """Query Xray StatsService non-destructively (--reset=false) for (uplink_bytes, downlink_bytes)."""
+    xbin = find_xray_bin()
+    if not xbin or not username:
+        return 0, 0
+    try:
+        proc = subprocess.run(
+            [xbin, "api", "statsquery", f"--server={XRAY_API_SERVER}", f"--pattern=user>>>{username}>>>traffic>>>", "--reset=false"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return 0, 0
+    if proc.returncode != 0 or not proc.stdout:
+        return 0, 0
+
+    up = 0
+    down = 0
+    try:
+        payload = json.loads(proc.stdout)
+        for item in payload.get("stat", []) or []:
+            name = str(item.get("name") or "")
+            val = int(item.get("value") or 0)
+            if name.endswith(">>>uplink"):
+                up += val
+            elif name.endswith(">>>downlink"):
+                down += val
+        return up, down
+    except Exception:
+        cur_dir = None
+        for line in proc.stdout.splitlines():
+            m_name = re.search(r'name:\s*"user>>>[^>]+>>>traffic>>>(uplink|downlink)"', line)
+            if m_name:
+                cur_dir = m_name.group(1)
+                continue
+            m_val = re.search(r"value:\s*(\d+)", line)
+            if m_val and cur_dir:
+                val = int(m_val.group(1))
+                if cur_dir == "uplink":
+                    up += val
+                else:
+                    down += val
+                cur_dir = None
+    return up, down
+
+
+def get_account_info(username: str) -> dict:
+    """Gather account protocol, expiry, suspend status, quota limit/usage, and IP limit."""
+    services = []
+    expiry = "-"
+    suspended = False
+    suspended_service = ""
+
+    if os.path.isfile(XRAY_CONFIG):
+        with open(XRAY_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1].lower() == username.lower():
+                    for svc, marker, _, _ in SERVICES_META:
+                        if parts[0] == marker:
+                            if svc not in services:
+                                services.append(svc)
+                            if len(parts) >= 3 and expiry == "-":
+                                expiry = parts[2]
+
+    for svc, _, _, _ in SERVICES_META:
+        susp_file = os.path.join(ETC_ROOT, "kyt", "suspended", svc, username)
+        if os.path.isfile(susp_file):
+            suspended = True
+            suspended_service = svc
+            if svc not in services:
+                services.append(svc)
+
+    primary_svc = services[0] if services else (suspended_service or "vless")
+    quota_limit = 0
+    quota_saved = 0
+    ip_limit = 0
+
+    for svc in (services or [primary_svc]):
+        ql = read_int_file(os.path.join(ETC_ROOT, svc, username))
+        qs = read_int_file(os.path.join(ETC_ROOT, "limit", svc, username))
+        il = read_int_file(os.path.join(ETC_ROOT, "kyt", "limit", svc, "ip", username))
+        if ql > quota_limit:
+            quota_limit = ql
+        if qs > quota_saved:
+            quota_saved = qs
+        if il > ip_limit:
+            ip_limit = il
+
+    live_up, live_down = query_xray_user_traffic(username)
+    total_used = quota_saved + live_up + live_down
+
+    susp_cmd = ""
+    unsusp_cmd = ""
+    for svc, _, scmd, ucmd in SERVICES_META:
+        if svc == primary_svc:
+            susp_cmd = scmd
+            unsusp_cmd = ucmd
+            break
+
+    return {
+        "username": username,
+        "services": services or [primary_svc],
+        "primary_service": primary_svc,
+        "expiry": expiry,
+        "suspended": suspended,
+        "ip_limit": ip_limit,
+        "quota_limit_bytes": quota_limit,
+        "quota_saved_bytes": quota_saved,
+        "live_uplink_bytes": live_up,
+        "live_downlink_bytes": live_down,
+        "quota_used_bytes": total_used,
+        "susp_cmd": susp_cmd,
+        "unsusp_cmd": unsusp_cmd,
+    }
+
+
+def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines: int = 25000, show_dns: bool = False) -> dict:
+    """Compute real-time session duration, online status, active IPs, top sites, and recent visits for a user."""
+    now_ts = time.time()
+    today_str = datetime.datetime.now().strftime("%Y/%m/%d")
+    events = []
+
+    if os.path.isfile(ACCESS_LOG):
+        with open(ACCESS_LOG, "r", encoding="utf-8", errors="ignore") as f:
+            raw_lines = collections.deque(f, maxlen=max_lines)
+        u_lc = username.lower()
+        for ln in raw_lines:
+            if u_lc not in ln.lower():
+                continue
+            ev = parse_access_line(ln, show_dns=show_dns)
+            if not ev or ev["user"].lower() != u_lc:
+                continue
+            enrich_event_with_sniff(ev, tracker)
+            events.append(ev)
+
+    if not events:
+        return {
+            "online_status": "OFFLINE",
+            "session_start_epoch": None,
+            "session_start_str": "-",
+            "connected_seconds": 0,
+            "last_seen_epoch": None,
+            "last_seen_str": "-",
+            "last_seen_ago_seconds": None,
+            "today_active_seconds": 0,
+            "active_ips": [],
+            "ip_stats": {},
+            "top_sites": [],
+            "recent_events": [],
+            "total_hits": 0,
+            "blocked_hits": 0,
+        }
+
+    # Walk backwards to find contiguous current/latest session (idle gap <= 15 minutes = 900s)
+    IDLE_GAP = 900.0
+    last_ev = events[-1]
+    last_epoch = last_ev["epoch"]
+    last_ago = max(0.0, now_ts - last_epoch)
+
+    if last_ago <= 300.0:
+        online_status = "ONLINE"
+    elif last_ago <= IDLE_GAP:
+        online_status = "IDLE"
+    else:
+        online_status = "OFFLINE"
+
+    session_start_idx = len(events) - 1
+    while session_start_idx > 0:
+        gap = events[session_start_idx]["epoch"] - events[session_start_idx - 1]["epoch"]
+        if gap > IDLE_GAP:
+            break
+        session_start_idx -= 1
+
+    session_start_epoch = events[session_start_idx]["epoch"]
+    session_start_str = events[session_start_idx]["time"]
+    if online_status in ("ONLINE", "IDLE"):
+        connected_seconds = max(0, int(now_ts - session_start_epoch))
+    else:
+        connected_seconds = max(0, int(last_epoch - session_start_epoch))
+
+    # Calculate total active time today across contiguous sessions
+    today_epochs = [e["epoch"] for e in events if e["date"] == today_str]
+    today_active = 0.0
+    if today_epochs:
+        seg_start = today_epochs[0]
+        seg_prev = today_epochs[0]
+        for ep in today_epochs[1:]:
+            if (ep - seg_prev) > IDLE_GAP:
+                today_active += max(60.0, seg_prev - seg_start)
+                seg_start = ep
+            seg_prev = ep
+        if online_status == "ONLINE":
+            today_active += max(1.0, now_ts - seg_start)
+        else:
+            today_active += max(60.0, seg_prev - seg_start)
+
+    # Active IPs (within current session or last 30 min) and all IP stats
+    ip_stats = {}
+    for ev in events:
+        ip = ev["client_ip"]
+        rec = ip_stats.get(ip)
+        if not rec:
+            ip_stats[ip] = {
+                "ip": ip,
+                "hits": 1,
+                "first_seen": ev["timestamp"],
+                "last_seen": ev["timestamp"],
+                "last_epoch": ev["epoch"],
+            }
+        else:
+            rec["hits"] += 1
+            rec["last_seen"] = ev["timestamp"]
+            rec["last_epoch"] = ev["epoch"]
+
+    session_ips = []
+    for ev in reversed(events[session_start_idx:]):
+        if ev["client_ip"] not in session_ips:
+            session_ips.append(ev["client_ip"])
+    # Fallback include most recent IPs if session had only 1
+    all_ips_ordered = [k for k, _ in sorted(ip_stats.items(), key=lambda kv: -kv[1]["last_epoch"])]
+    active_ips = session_ips if session_ips else all_ips_ordered[:5]
+
+    # Top sites & blocked count
+    site_counts = collections.Counter()
+    site_blocked = {}
+    blocked_hits = 0
+    for ev in events:
+        if ev["status"] == "BLOCKED":
+            blocked_hits += 1
+            site_blocked[ev["host"]] = True
+        site_counts[ev["host"]] += 1
+
+    top_sites = [
+        {"host": h, "hits": c, "blocked": bool(site_blocked.get(h, False))}
+        for h, c in site_counts.most_common(15)
+    ]
+
+    # Deduplicated recent events (newest last -> caller can reverse)
+    recent = []
+    seen_ts = {}
+    for ev in events:
+        k = (ev["client_ip"], ev["host"], ev["status"])
+        if seen_ts.get(k) == ev["timestamp"]:
+            continue
+        seen_ts[k] = ev["timestamp"]
+        recent.append(ev)
+
+    return {
+        "online_status": online_status,
+        "session_start_epoch": session_start_epoch,
+        "session_start_str": session_start_str,
+        "connected_seconds": connected_seconds,
+        "last_seen_epoch": last_epoch,
+        "last_seen_str": last_ev["timestamp"],
+        "last_seen_ago_seconds": int(last_ago),
+        "today_active_seconds": int(today_active),
+        "active_ips": active_ips,
+        "all_ips": all_ips_ordered,
+        "ip_stats": ip_stats,
+        "top_sites": top_sites,
+        "recent_events": recent[-60:],
+        "total_hits": len(events),
+        "blocked_hits": blocked_hits,
+    }
+
+
+def make_bar(ratio: float, length: int = 10, fill_color: str = C_GREEN) -> str:
+    r = max(0.0, min(1.0, ratio))
+    filled = int(round(r * length))
+    return col(fill_color, "█" * filled) + col(C_DIM, "░" * (length - filled))
+
+
+def make_risk_bar(score: int, level: str, length: int = 10) -> str:
+    c = C_RED if level == "HIGH" else (C_YELLOW if level == "MEDIUM" else C_GREEN)
+    return f"[{make_bar(score / 100.0, length, c)}] {col(C_BOLD + c, f'{score}/100 {level}')}"
+
+
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+
+def make_sparkline(values) -> str:
+    if not values:
+        return col(C_DIM, "▁" * 16)
+    mx = max(values) or 1
+    chars = []
+    for v in values:
+        idx = min(len(SPARK_CHARS) - 1, int((v / mx) * (len(SPARK_CHARS) - 1))) if v > 0 else 0
+        chars.append(SPARK_CHARS[idx])
+    return col(C_CYAN, "".join(chars))
+
+
+def cmd_ip_info(args):
+    info = lookup_ip_intel(args.ip, refresh=args.refresh)
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+    print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+    print(col(C_BOLD + C_WHITE, f"  DETAIL IP INTELLIGENCE (SCAMALYTICS-STYLE) : {info['ip']}"))
+    print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+    print(f"  Risk Score   : {make_risk_bar(info['risk_score'], info['risk_level'], 12)}")
+    print(f"  Tipe Koneksi : {col(C_WHITE, info['connection_type'])}")
+    print(f"  ISP          : {info['isp']}")
+    print(f"  Organisasi   : {info['org']}")
+    print(f"  ASN          : {info['asn']} ({info['asname']})")
+    print(f"  Lokasi       : {info['city']}, {info['region']}, {info['country']} ({info['country_code']})")
+    if info["lat"] is not None and info["lon"] is not None:
+        print(f"  Koordinat    : {info['lat']}, {info['lon']}  |  Timezone: {info['timezone']}")
+    else:
+        print(f"  Timezone     : {info['timezone']}")
+    print(f"  Hostname/rDNS: {info['reverse']}")
+    print(
+        f"  Deteksi Flag : Mobile={'Ya' if info['mobile'] else 'Tidak'}  |  "
+        f"Proxy/VPN={'YA' if info['proxy'] else 'Tidak'}  |  "
+        f"Datacenter={'YA' if info['hosting'] else 'Tidak'}"
+    )
+    print(f"  Sumber Data  : {col(C_DIM, info['source'])}")
+    return 0
+
+
+def cmd_client_info(args):
+    tracker = SniffDomainTracker()
+    preload_tracker(tracker, max_lines=30000)
+    acct = get_account_info(args.user)
+    sess = analyze_user_sessions(args.user, tracker, max_lines=25000, show_dns=args.show_dns)
+
+    ip_details = []
+    for ip in sess["active_ips"][:5]:
+        det = lookup_ip_intel(ip, refresh=args.refresh, offline_only=args.no_ip_lookup)
+        st = sess["ip_stats"].get(ip) or {}
+        det["hits"] = st.get("hits", 0)
+        det["last_seen"] = st.get("last_seen", "-")
+        ip_details.append(det)
+
+    blocklist = load_blocklist()
+    applicable_blocks = [
+        b for b in blocklist
+        if (b.get("scope") or "all").lower() in ("all", args.user.lower())
+    ]
+
+    payload = {
+        "account": acct,
+        "session": {k: v for k, v in sess.items() if k != "recent_events"},
+        "ip_details": ip_details,
+        "active_blocks": applicable_blocks,
+        "recent_events": [
+            {k: v for k, v in ev.items() if k != "epoch"}
+            for ev in reversed(sess["recent_events"][-25:])
+        ],
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    # Clean human-readable snapshot
+    st_badge = col(C_BOLD + C_GREEN, "● ONLINE") if sess["online_status"] == "ONLINE" else (
+        col(C_BOLD + C_YELLOW, "◐ IDLE") if sess["online_status"] == "IDLE" else col(C_DIM, "○ OFFLINE")
+    )
+    print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+    print(f"  {col(C_BOLD + C_WHITE, '@' + acct['username'])} ({acct['primary_service'].upper()})  |  {st_badge}  |  Exp: {acct['expiry']}")
+    print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+    print(f"  Durasi Sesi   : {fmt_duration(sess['connected_seconds'])} (Mulai {sess['session_start_str']} · Aktif {fmt_ago(sess['last_seen_ago_seconds'])})")
+    print(f"  Aktif Hari Ini: {fmt_duration(sess['today_active_seconds'])}")
+    qlim_s = fmt_bytes(acct["quota_limit_bytes"]) if acct["quota_limit_bytes"] > 0 else "Unlimited"
+    print(f"  Kuota Terpakai: {fmt_bytes(acct['quota_used_bytes'])} / {qlim_s}  (Live: ▼ {fmt_bytes(acct['live_downlink_bytes'])} | ▲ {fmt_bytes(acct['live_uplink_bytes'])})")
+    ilim_s = str(acct["ip_limit"]) if acct["ip_limit"] > 0 else "Unlimited"
+    print(f"  IP Aktif      : {len(sess['active_ips'])} / {ilim_s}  |  Total Hit: {sess['total_hits']} ({sess['blocked_hits']} blocked)")
+    for idx, det in enumerate(ip_details, 1):
+        print()
+        print(col(C_BOLD + C_CYAN, f"  [IP #{idx}] {det['ip']}"))
+        print(f"    Risk Score : {make_risk_bar(det['risk_score'], det['risk_level'])}")
+        print(f"    ISP / ASN  : {det['isp']} ({det['asn']}) — {det['connection_type']}")
+        print(f"    Lokasi     : {det['city']}, {det['region']}, {det['country']} ({det['timezone']})")
+        print(f"    Hostname   : {det['reverse']}")
+        print(f"    Flags      : Mobile={'Ya' if det['mobile'] else 'Tidak'} | Proxy/VPN={'YA' if det['proxy'] else 'Tidak'} | Hosting={'YA' if det['hosting'] else 'Tidak'}")
+    return 0
+
+
+def _toggle_user_suspend(acct: dict) -> str:
+    cmd_name = acct["unsusp_cmd"] if acct["suspended"] else acct["susp_cmd"]
+    if not cmd_name:
+        return "Perintah suspend tidak tersedia untuk protokol ini."
+    cmd_path = shutil.which(cmd_name) or os.path.join("/usr/local/sbin", cmd_name)
+    if not os.path.isfile(cmd_path):
+        return f"Script {cmd_name} tidak ditemukan."
+    proc = subprocess.run(
+        [cmd_path, "--user", acct["username"], "--reason", "parental-pause"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+    )
+    if proc.returncode == 0:
+        return f"Akun @{acct['username']} berhasil {'DIAKTIFKAN KEMBALI' if acct['suspended'] else 'DI-PAUSE (SUSPENDED)'}."
+    return f"Gagal menjalankan {cmd_name}: {(proc.stderr or proc.stdout).strip()}"
+
+
+def render_watch_frame(
+    acct: dict,
+    sess: dict,
+    ip_cache_map: dict,
+    selected_ip_idx: int,
+    feed_events: list,
+    blocks: list,
+    dl_bps: float,
+    ul_bps: float,
+    sess_dl_bytes: int,
+    sess_ul_bytes: int,
+    spark_hist: list,
+    paused: bool,
+    show_dns: bool,
+    toast_msg: str,
+    term_cols: int,
+    term_rows: int,
+) -> str:
+    w = max(64, min(124, term_cols))
+    inner = w - 2
+    now_str = datetime.datetime.now().strftime("%H:%M:%S WIB")
+
+    def box_top(title_left: str, title_right: str = "") -> str:
+        tl = f"─ {title_left} "
+        tr = f" {title_right} ─" if title_right else ""
+        fill = max(1, inner - vis_len(tl) - vis_len(tr))
+        return col(C_CYAN, "╭" + tl + ("─" * fill) + tr + "╮")
+
+    def box_sep(title_left: str = "", title_right: str = "") -> str:
+        if not title_left and not title_right:
+            return col(C_CYAN, "├" + ("─" * inner) + "┤")
+        tl = f"─ {title_left} " if title_left else ""
+        tr = f" {title_right} ─" if title_right else ""
+        fill = max(1, inner - vis_len(tl) - vis_len(tr))
+        return col(C_CYAN, "├" + tl + ("─" * fill) + tr + "┤")
+
+    def box_row(content: str) -> str:
+        # Truncate safely only if plain text exceeds inner width
+        padded = pad_vis(content, inner)
+        return col(C_CYAN, "│") + padded + col(C_CYAN, "│")
+
+    def box_bot(footer_txt: str) -> str:
+        ft = f"─ {footer_txt} "
+        fill = max(1, inner - vis_len(ft))
+        return col(C_CYAN, "╰" + ft + ("─" * fill) + "╯")
+
+    lines = []
+
+    # ── Header ──
+    st = sess["online_status"]
+    if acct["suspended"]:
+        badge = col(C_BOLD + C_RED, "[✖ SUSPENDED]")
+    elif st == "ONLINE":
+        badge = col(C_BOLD + C_GREEN, "[● ONLINE]")
+    elif st == "IDLE":
+        badge = col(C_BOLD + C_YELLOW, "[◐ IDLE]")
+    else:
+        badge = col(C_DIM, "[○ OFFLINE]")
+    pause_tag = col(C_BOLD + C_YELLOW, " [PAUSED]") if paused else ""
+    lines.append(box_top(col(C_BOLD + C_WHITE, "PANELXRAY LIVE CLIENT INSPECTOR") + pause_tag, f"{badge} {col(C_DIM, now_str)}"))
+
+    # ── Account & Live Connection Summary ──
+    proto_lbl = "/".join(s.upper() for s in acct["services"])
+    acct_st = col(C_BOLD + C_RED, "SUSPENDED") if acct["suspended"] else col(C_GREEN, "ACTIVE")
+    ip_cnt = len(sess["active_ips"])
+    ip_lim = acct["ip_limit"]
+    ip_lim_s = str(ip_lim) if ip_lim > 0 else "∞"
+    ip_cnt_col = C_YELLOW if (ip_cnt > 1 or (ip_lim > 0 and ip_cnt > ip_lim)) else C_WHITE
+
+    row1 = (
+        f"  {col(C_DIM, 'USER  :')} {col(C_BOLD + C_YELLOW, '@' + acct['username'])} "
+        f"{col(C_CYAN, '(' + proto_lbl + ')')}   "
+        f"{col(C_DIM, 'AKUN:')} {acct_st} {col(C_DIM, '(Exp: ' + acct['expiry'] + ')')}   "
+        f"{col(C_DIM, 'IP AKTIF:')} {col(C_BOLD + ip_cnt_col, f'{ip_cnt}/{ip_lim_s}')}"
+    )
+    lines.append(box_row(row1))
+
+    dur_txt = fmt_duration(sess["connected_seconds"])
+    today_txt = fmt_duration(sess["today_active_seconds"])
+    ago_txt = fmt_ago(sess["last_seen_ago_seconds"])
+    row2 = (
+        f"  {col(C_DIM, 'DURASI:')} {col(C_BOLD + C_GREEN, dur_txt)} "
+        f"{col(C_DIM, '(Mulai ' + sess['session_start_str'] + ' · ' + ago_txt + ')')}   "
+        f"{col(C_DIM, 'HARI INI:')} {col(C_WHITE, today_txt)}"
+    )
+    lines.append(box_row(row2))
+
+    qlim = acct["quota_limit_bytes"]
+    qused = acct["quota_used_bytes"]
+    if qlim > 0:
+        q_ratio = qused / float(qlim)
+        q_col = C_RED if q_ratio >= 0.9 else (C_YELLOW if q_ratio >= 0.7 else C_GREEN)
+        q_disp = f"{col(q_col, fmt_bytes(qused))} / {fmt_bytes(qlim)} [{make_bar(q_ratio, 8, q_col)}]"
+    else:
+        q_disp = f"{col(C_WHITE, fmt_bytes(qused))} / Unlimited"
+
+    row3 = (
+        f"  {col(C_DIM, 'SPEED :')} {col(C_GREEN, '▼ ' + fmt_speed(dl_bps))}  "
+        f"{col(C_CYAN, '▲ ' + fmt_speed(ul_bps))}   "
+        f"{col(C_DIM, 'SESI:')} {col(C_WHITE, '▼' + fmt_bytes(sess_dl_bytes) + ' ▲' + fmt_bytes(sess_ul_bytes))}   "
+        f"{col(C_DIM, 'PULSE:')} {make_sparkline(spark_hist)}"
+    )
+    lines.append(box_row(row3))
+
+    row4 = (
+        f"  {col(C_DIM, 'KUOTA :')} {q_disp}   "
+        f"{col(C_DIM, 'TOTAL HIT:')} {col(C_WHITE, str(sess['total_hits']))} "
+        f"({col(C_RED if sess['blocked_hits'] else C_DIM, str(sess['blocked_hits']) + ' diblokir')})"
+    )
+    lines.append(box_row(row4))
+
+    # ── Scamalytics-Style IP Intelligence Card ──
+    ips = sess["active_ips"]
+    cur_ip = ips[selected_ip_idx % len(ips)] if ips else "-"
+    ip_tag = f"IP {(selected_ip_idx % len(ips)) + 1}/{len(ips)} · [I] Ganti" if len(ips) > 1 else (f"IP 1/1" if ips else "Belum Ada IP")
+    lines.append(box_sep(col(C_BOLD + C_WHITE, "IP INTELLIGENCE (SCAMALYTICS-STYLE)"), col(C_DIM, ip_tag)))
+
+    if cur_ip == "-":
+        lines.append(box_row(f"  {col(C_DIM, 'Menunggu koneksi pertama dari client @' + acct['username'] + '...')}"))
+    else:
+        intel = ip_cache_map.get(cur_ip)
+        if not intel or intel.get("source") == "loading":
+            lines.append(box_row(f"  {col(C_DIM, 'IP Client :')} {col(C_BOLD + C_CYAN, cur_ip)}   {col(C_YELLOW, 'Memuat detail ISP, lokasi & risk score...')}"))
+        else:
+            risk_txt = make_risk_bar(intel["risk_score"], intel["risk_level"], 10)
+            lines.append(box_row(
+                f"  {col(C_DIM, 'IP Client  :')} {col(C_BOLD + C_CYAN, f'{cur_ip:<17}')} "
+                f"{col(C_DIM, 'Risk Score :')} {risk_txt}"
+            ))
+            isp_s = clip(intel["isp"], max(20, inner - 44))
+            lines.append(box_row(
+                f"  {col(C_DIM, 'ISP / Org  :')} {col(C_WHITE, isp_s)}   "
+                f"{col(C_DIM, 'ASN:')} {col(C_YELLOW, intel['asn'])}"
+            ))
+            loc_s = clip(f"{intel['city']}, {intel['region']}, {intel['country']} ({intel['country_code']})", max(22, inner - 42))
+            lines.append(box_row(
+                f"  {col(C_DIM, 'Lokasi     :')} {col(C_WHITE, loc_s)}   "
+                f"{col(C_DIM, 'TZ:')} {col(C_DIM, intel['timezone'])}"
+            ))
+            proxy_c = col(C_BOLD + C_RED, "YA") if intel["proxy"] else col(C_GREEN, "Tidak")
+            host_c = col(C_YELLOW, "YA") if intel["hosting"] else col(C_GREEN, "Tidak")
+            mob_c = col(C_CYAN, "Ya") if intel["mobile"] else col(C_DIM, "Tidak")
+            lines.append(box_row(
+                f"  {col(C_DIM, 'Tipe Akses :')} {col(C_WHITE, intel['connection_type'])}   "
+                f"{col(C_DIM, 'Mobile:')} {mob_c}  {col(C_DIM, 'Proxy/VPN:')} {proxy_c}  {col(C_DIM, 'Datacenter:')} {host_c}"
+            ))
+            rdns_s = clip(intel["reverse"], inner - 20)
+            lines.append(box_row(
+                f"  {col(C_DIM, 'Hostname   :')} {col(C_DIM, rdns_s)}"
+            ))
+
+    # ── Top 5 Sites & Active Blocks (side-by-side on wide terminals) ──
+    if w >= 88:
+        left_w = (inner - 1) // 2
+        right_w = inner - 1 - left_w
+        lines.append(box_sep(col(C_BOLD + C_WHITE, "TOP 5 SITUS DIKUNJUNGI"), col(C_BOLD + C_WHITE, f"BLOKIR AKTIF ({len(blocks)})")))
+        top5 = sess["top_sites"][:5]
+        blk5 = blocks[:5]
+        panel_rows = max(3, min(5, max(len(top5), len(blk5), 1)))
+        for i in range(panel_rows):
+            if i < len(top5):
+                ts = top5[i]
+                hc = C_RED if ts["blocked"] else C_WHITE
+                dom_w = max(12, left_w - 15)
+                h_txt = f"{clip(ts['host'], dom_w):<{dom_w}}"
+                hits_txt = f"({ts['hits']}x)"
+                left_cell = f"  {col(C_DIM, f'{i + 1}.')} {col(hc, h_txt)} {col(C_DIM, hits_txt)}"
+            elif i == 0:
+                left_cell = f"  {col(C_DIM, 'Belum ada situs tercatat')}"
+            else:
+                left_cell = ""
+
+            if i < len(blk5):
+                b = blk5[i]
+                sc = "[SEMUA]" if (b.get("scope") or "all") == "all" else f"[@{b.get('scope')}]"
+                dom_w2 = max(10, right_w - len(sc) - 7)
+                b_dom = f"{clip(b.get('domain', '-'), dom_w2):<{dom_w2}}"
+                right_cell = f"  {col(C_RED, '✖')} {col(C_WHITE, b_dom)} {col(C_YELLOW, sc)}"
+            elif i == 0:
+                right_cell = f"  {col(C_DIM, 'Belum ada blokir — tekan [B] untuk blokir')}"
+            else:
+                right_cell = ""
+
+            lines.append(box_row(pad_vis(left_cell, left_w) + col(C_CYAN, "│") + pad_vis(right_cell, right_w)))
+    else:
+        lines.append(box_sep(col(C_BOLD + C_WHITE, "TOP 3 SITUS"), col(C_DIM, f"BLOKIR: {len(blocks)}")))
+        top3 = sess["top_sites"][:3]
+        if not top3:
+            lines.append(box_row(f"  {col(C_DIM, 'Belum ada situs tercatat')}"))
+        else:
+            for i, ts in enumerate(top3, 1):
+                hc = C_RED if ts["blocked"] else C_WHITE
+                h_txt = clip(ts["host"], inner - 16)
+                hits_txt = f"({ts['hits']} hit)"
+                lines.append(box_row(f"  {col(C_DIM, f'{i}.')} {col(hc, h_txt)} {col(C_DIM, hits_txt)}"))
+
+    # ── Live Traffic Feed (Dynamic Height) ──
+    dns_tag = "DNS:ON" if show_dns else "DNS:OFF"
+    lines.append(box_sep(col(C_BOLD + C_WHITE, "LIVE TRAFFIC FEED (TERBARU DI ATAS)"), col(C_DIM, dns_tag)))
+
+    # Calculate remaining rows for live feed
+    # Reserve: current header lines + 1 table header + 1 toast (if any) + 1 bottom border + 1 buffer
+    extra_rows = 2 + (1 if toast_msg else 0)
+    feed_rows = max(4, term_rows - len(lines) - extra_rows - 1)
+
+    dom_col_w = max(18, inner - 45)
+    tbl_hdr = f"  {'NO':<3} {'WAKTU':<8} │ {'IP CLIENT':<15} │ {'SITUS / DOMAIN':<{dom_col_w}} │ {'STATUS':<7}"
+    lines.append(box_row(col(C_BOLD + C_DIM, tbl_hdr)))
+
+    shown_events = feed_events[:feed_rows]
+    for i in range(feed_rows):
+        if i < len(shown_events):
+            ev = shown_events[i]
+            host_disp = ev["host"] if not ev["port"] or ev["port"] in ("443", "80") else f"{ev['host']}:{ev['port']}"
+            if ev["status"] == "BLOCKED":
+                st_s = col(C_BOLD + C_RED, "✖ BLOCK")
+                h_s = col(C_RED, f"{clip(host_disp, dom_col_w):<{dom_col_w}}")
+            else:
+                st_s = col(C_GREEN, "● ALLOW")
+                h_s = col(C_WHITE, f"{clip(host_disp, dom_col_w):<{dom_col_w}}")
+            c_ip_txt = f"{clip(ev['client_ip'], 15):<15}"
+            row_s = (
+                f"  {col(C_DIM, f'{i + 1:<3}')} {col(C_DIM, ev['time'])} │ "
+                f"{col(C_CYAN, c_ip_txt)} │ {h_s} │ {st_s}"
+            )
+            lines.append(box_row(row_s))
+        else:
+            lines.append(box_row(""))
+
+    if toast_msg:
+        lines.append(box_row(f"  {col(C_BOLD + C_YELLOW, '» ' + clip(toast_msg, inner - 5))}"))
+
+    hotkeys = "[B]Blokir [U]Buka [S]PauseNet [I]IP [P]Pause [D]DNS [Q]Keluar"
+    lines.append(box_bot(col(C_WHITE, clip(hotkeys, inner - 4))))
+    return "\n".join(line + "\033[K" for line in lines)
+
+
+def cmd_watch(args):
+    username = args.user.strip()
+    tracker = SniffDomainTracker()
+    preload_tracker(tracker, max_lines=25000)
+
+    # Initial snapshot
+    acct = get_account_info(username)
+    sess = analyze_user_sessions(username, tracker, max_lines=25000, show_dns=args.show_dns)
+    blocks = [b for b in load_blocklist() if (b.get("scope") or "all").lower() in ("all", username.lower())]
+
+    # Background IP intelligence fetcher (never freezes the 1s TUI)
+    ip_cache_map = {}
+    fetching_ips = set()
+
+    def ensure_ip_intel_async(ip_list, force_refresh: bool = False):
+        for ip in ip_list:
+            if not ip or ip == "-":
+                continue
+            if not force_refresh and (ip in ip_cache_map or ip in fetching_ips):
+                continue
+            # Check disk cache synchronously first (instant!)
+            if not force_refresh:
+                c = lookup_ip_intel(ip, offline_only=True)
+                if c.get("source") != "loading":
+                    ip_cache_map[ip] = c
+                    continue
+            fetching_ips.add(ip)
+            ip_cache_map.setdefault(ip, {"ip": ip, "source": "loading"})
+
+            def _worker(target_ip=ip, do_ref=force_refresh):
+                try:
+                    ip_cache_map[target_ip] = lookup_ip_intel(target_ip, refresh=do_ref)
+                finally:
+                    fetching_ips.discard(target_ip)
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+
+    if args.render_once:
+        for ip in sess["active_ips"][:2]:
+            ip_cache_map[ip] = lookup_ip_intel(ip, offline_only=args.no_ip_lookup)
+        feed = list(reversed(sess["recent_events"][-20:]))
+        tsize = shutil.get_terminal_size((108, 32))
+        frame = render_watch_frame(
+            acct=acct,
+            sess=sess,
+            ip_cache_map=ip_cache_map,
+            selected_ip_idx=0,
+            feed_events=feed,
+            blocks=blocks,
+            dl_bps=0.0,
+            ul_bps=0.0,
+            sess_dl_bytes=0,
+            sess_ul_bytes=0,
+            spark_hist=[0] * 16,
+            paused=False,
+            show_dns=args.show_dns,
+            toast_msg="",
+            term_cols=args.cols or tsize.columns,
+            term_rows=args.rows or tsize.lines,
+        )
+        print(frame)
+        return 0
+
+    ensure_ip_intel_async(sess["active_ips"])
+
+    # Live state
+    feed_events = collections.deque(reversed(sess["recent_events"][-40:]), maxlen=80)
+    selected_ip_idx = 0
+    paused = False
+    show_dns = args.show_dns
+    toast_msg = ""
+    toast_until = 0.0
+
+    # Bandwidth & session quota tracker (resilient to vpn-quota-sync 3-min --reset=true!)
+    prev_up = acct["live_uplink_bytes"]
+    prev_down = acct["live_downlink_bytes"]
+    prev_stat_t = time.monotonic()
+    sess_dl_bytes = 0
+    sess_ul_bytes = 0
+    dl_bps = 0.0
+    ul_bps = 0.0
+    spark_hist = collections.deque([0] * 18, maxlen=18)
+    tick_hits = 0
+
+    acc_f, acc_ino = open_tail_handle(ACCESS_LOG)
+    err_f, err_ino = open_tail_handle(ERROR_LOG)
+    pending = collections.deque()
+    dedup_seen = {}
+
+    stop_flag = False
+
+    def _sig(_s, _f):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+
+    old_tty = None
+    in_alt_screen = False
+
+    def enter_tui():
+        nonlocal old_tty, in_alt_screen
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[?1049h\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+            in_alt_screen = True
+        if HAS_TERMIOS and sys.stdin.isatty():
+            old_tty = termios.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())
+
+    def leave_tui():
+        nonlocal old_tty, in_alt_screen
+        if HAS_TERMIOS and old_tty is not None and sys.stdin.isatty():
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty)
+            except Exception:
+                pass
+            old_tty = None
+        if in_alt_screen and sys.stdout.isatty():
+            sys.stdout.write("\033[?25h\033[?1049l")
+            sys.stdout.flush()
+            in_alt_screen = False
+
+    def set_toast(msg: str, duration: float = 5.0):
+        nonlocal toast_msg, toast_until
+        toast_msg = msg
+        toast_until = time.monotonic() + duration
+
+    def handle_quick_block():
+        nonlocal blocks
+        leave_tui()
+        try:
+            print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+            print(col(C_BOLD + C_WHITE, f"  BLOKIR SITUS CEPAT (Monitor @{username})"))
+            print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+            recent_unique = []
+            for ev in feed_events:
+                if ev["host"] not in recent_unique:
+                    recent_unique.append(ev["host"])
+                if len(recent_unique) >= 10:
+                    break
+            if recent_unique:
+                print(col(C_DIM, "  Situs terbaru dari live feed:"))
+                for idx, h in enumerate(recent_unique, 1):
+                    print(f"    [{idx:02d}] {h}")
+                print()
+            raw = input("  Ketik NOMOR di atas atau NAMA DOMAIN (Enter = batal): ").strip()
+            if not raw:
+                return
+            if raw.isdigit() and 1 <= int(raw) <= len(recent_unique):
+                target_dom = recent_unique[int(raw) - 1]
+            else:
+                target_dom = raw
+            print(f"  Target situs: {col(C_RED, target_dom)}")
+            print(f"    [1] Khusus user @{username} saja (Default)")
+            print("    [2] Semua user (Global)")
+            sc_choice = input("  Pilih cakupan [1/2]: ").strip()
+            scope = "all" if sc_choice == "2" else username
+            note = input("  Catatan opsional (Enter skip): ").strip()
+            ns = argparse.Namespace(domain=target_dom, user=scope, note=note, no_reload=False, json=False)
+            rc = cmd_add(ns)
+            if rc == 0:
+                blocks = [b for b in load_blocklist() if (b.get("scope") or "all").lower() in ("all", username.lower())]
+                set_toast(f"Diblokir: {target_dom} ({'SEMUA' if scope == 'all' else '@' + scope})")
+            else:
+                set_toast(f"Gagal memblokir {target_dom}")
+            time.sleep(0.8)
+        except (KeyboardInterrupt, EOFError):
+            pass
+        finally:
+            enter_tui()
+
+    def handle_quick_unblock():
+        nonlocal blocks
+        leave_tui()
+        try:
+            print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+            print(col(C_BOLD + C_WHITE, "  BUKA BLOKIR SITUS CEPAT"))
+            print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+            cmd_list(argparse.Namespace(user=None, json=False))
+            print()
+            raw = input("  Ketik NOMOR atau DOMAIN untuk buka blokir (Enter = batal): ").strip()
+            if raw:
+                rc = cmd_remove(argparse.Namespace(target=raw, user="", no_reload=False, json=False))
+                if rc == 0:
+                    blocks = [b for b in load_blocklist() if (b.get("scope") or "all").lower() in ("all", username.lower())]
+                    set_toast(f"Blokir '{raw}' dihapus")
+                else:
+                    set_toast(f"Gagal hapus '{raw}'")
+                time.sleep(0.8)
+        except (KeyboardInterrupt, EOFError):
+            pass
+        finally:
+            enter_tui()
+
+    def handle_toggle_suspend():
+        nonlocal acct
+        leave_tui()
+        try:
+            action = "AKTIFKAN KEMBALI" if acct["suspended"] else "PAUSE (SUSPEND) INTERNET"
+            ans = input(f"  Konfirmasi {action} untuk @{username}? [y/N]: ").strip()
+            if ans.lower() == "y":
+                msg = _toggle_user_suspend(acct)
+                acct = get_account_info(username)
+                set_toast(msg, 6.0)
+        except (KeyboardInterrupt, EOFError):
+            pass
+        finally:
+            enter_tui()
+
+    def ingest_event(ev):
+        nonlocal tick_hits
+        enrich_event_with_sniff(ev, tracker)
+        now_t = time.monotonic()
+        # Update session live counters
+        sess["total_hits"] += 1
+        if ev["status"] == "BLOCKED":
+            sess["blocked_hits"] += 1
+        sess["last_seen_epoch"] = ev["epoch"]
+        sess["last_seen_str"] = ev["timestamp"]
+        sess["online_status"] = "ONLINE"
+        if sess["session_start_epoch"] is None:
+            sess["session_start_epoch"] = ev["epoch"]
+            sess["session_start_str"] = ev["time"]
+        if ev["client_ip"] not in sess["active_ips"]:
+            sess["active_ips"].insert(0, ev["client_ip"])
+            ensure_ip_intel_async([ev["client_ip"]])
+        # Update top sites counter in memory
+        found_top = False
+        for ts in sess["top_sites"]:
+            if ts["host"] == ev["host"]:
+                ts["hits"] += 1
+                if ev["status"] == "BLOCKED":
+                    ts["blocked"] = True
+                found_top = True
+                break
+        if not found_top:
+            sess["top_sites"].append({"host": ev["host"], "hits": 1, "blocked": ev["status"] == "BLOCKED"})
+        sess["top_sites"].sort(key=lambda x: -x["hits"])
+        tick_hits += 1
+
+        if paused:
+            return
+        dk = (ev["client_ip"], ev["host"], ev["status"])
+        if (now_t - dedup_seen.get(dk, 0.0)) < 1.5:
+            return
+        dedup_seen[dk] = now_t
+        feed_events.appendleft(ev)
+
+    enter_tui()
+    last_render = 0.0
+    last_stat_poll = 0.0
+    u_lc = username.lower()
+
+    try:
+        while not stop_flag:
+            # 1. Drain error.log for sniffed domains
+            if err_f is not None:
+                while True:
+                    eline = err_f.readline()
+                    if not eline:
+                        break
+                    tracker.feed_line(eline)
+
+            # 2. Drain access.log for this user
+            if acc_f is not None:
+                while True:
+                    aline = acc_f.readline()
+                    if not aline:
+                        break
+                    if u_lc not in aline.lower():
+                        continue
+                    ev = parse_access_line(aline, show_dns=show_dns)
+                    if not ev or ev["user"].lower() != u_lc:
+                        continue
+                    if not is_ip_addr(ev["host"]):
+                        ingest_event(ev)
+                    else:
+                        pending.append((time.monotonic(), ev))
+
+            # 3. Flush pending IP events once sniffed domain arrives or 0.25s elapsed
+            now_m = time.monotonic()
+            while pending:
+                ts_added, ev = pending[0]
+                dom, _ = tracker.resolve(ev["host"], ev["port"], ev["epoch"])
+                if dom is not None or (now_m - ts_added) >= 0.25:
+                    pending.popleft()
+                    ingest_event(ev)
+                else:
+                    break
+
+            # 4. Poll Xray live traffic stats & update duration every ~1s
+            if (now_m - last_stat_poll) >= 1.0:
+                last_stat_poll = now_m
+                dt = max(0.5, now_m - prev_stat_t)
+                prev_stat_t = now_m
+
+                cur_up, cur_down = query_xray_user_traffic(username)
+                # Handle 3-minute vpn-quota-sync reset cleanly without negative spikes
+                d_up = (cur_up - prev_up) if cur_up >= prev_up else cur_up
+                d_down = (cur_down - prev_down) if cur_down >= prev_down else cur_down
+                prev_up, prev_down = cur_up, cur_down
+
+                ul_bps = d_up / dt
+                dl_bps = d_down / dt
+                sess_ul_bytes += d_up
+                sess_dl_bytes += d_down
+
+                # Refresh saved quota from disk (updates every 3 min by vpn-quota-sync)
+                saved_q = 0
+                for svc in acct["services"]:
+                    qs = read_int_file(os.path.join(ETC_ROOT, "limit", svc, username))
+                    if qs > saved_q:
+                        saved_q = qs
+                acct["quota_saved_bytes"] = saved_q
+                acct["live_uplink_bytes"] = cur_up
+                acct["live_downlink_bytes"] = cur_down
+                acct["quota_used_bytes"] = saved_q + cur_up + cur_down
+
+                # Tick connected duration & online status live
+                now_wall = time.time()
+                if sess["last_seen_epoch"] is not None:
+                    ago = max(0.0, now_wall - sess["last_seen_epoch"])
+                    sess["last_seen_ago_seconds"] = int(ago)
+                    if ago <= 300.0:
+                        sess["online_status"] = "ONLINE"
+                    elif ago <= 900.0:
+                        sess["online_status"] = "IDLE"
+                    else:
+                        sess["online_status"] = "OFFLINE"
+                    if sess["online_status"] in ("ONLINE", "IDLE") and sess["session_start_epoch"] is not None:
+                        sess["connected_seconds"] = max(0, int(now_wall - sess["session_start_epoch"]))
+                        sess["today_active_seconds"] += 1 if sess["online_status"] == "ONLINE" else 0
+
+                # Sparkline uses combined speed KB/s + request hits so pulse always feels alive
+                pulse_val = int((dl_bps + ul_bps) / 1024.0) + (tick_hits * 4)
+                spark_hist.append(pulse_val)
+                tick_hits = 0
+
+                acc_f, acc_ino = check_rotate_handle(ACCESS_LOG, acc_f, acc_ino)
+                err_f, err_ino = check_rotate_handle(ERROR_LOG, err_f, err_ino)
+
+                if toast_msg and now_m > toast_until:
+                    toast_msg = ""
+
+            # 5. Render full-screen frame smoothly
+            if (now_m - last_render) >= 0.5:
+                last_render = now_m
+                tsize = shutil.get_terminal_size((100, 30))
+                frame = render_watch_frame(
+                    acct=acct,
+                    sess=sess,
+                    ip_cache_map=ip_cache_map,
+                    selected_ip_idx=selected_ip_idx,
+                    feed_events=list(feed_events),
+                    blocks=blocks,
+                    dl_bps=dl_bps,
+                    ul_bps=ul_bps,
+                    sess_dl_bytes=sess_dl_bytes,
+                    sess_ul_bytes=sess_ul_bytes,
+                    spark_hist=list(spark_hist),
+                    paused=paused,
+                    show_dns=show_dns,
+                    toast_msg=toast_msg,
+                    term_cols=tsize.columns,
+                    term_rows=tsize.lines,
+                )
+                sys.stdout.write("\033[H" + frame + "\033[J")
+                sys.stdout.flush()
+
+            # 6. Non-blocking keyboard input wait (0.12s)
+            if HAS_TERMIOS and sys.stdin.isatty():
+                rlist, _, _ = select.select([sys.stdin], [], [], 0.12)
+                if rlist:
+                    ch = sys.stdin.read(1).lower()
+                    if ch in ("q", "\x03"):
+                        stop_flag = True
+                    elif ch == "b":
+                        handle_quick_block()
+                        last_render = 0.0
+                    elif ch == "u":
+                        handle_quick_unblock()
+                        last_render = 0.0
+                    elif ch == "s":
+                        handle_toggle_suspend()
+                        last_render = 0.0
+                    elif ch == "i":
+                        if sess["active_ips"]:
+                            selected_ip_idx = (selected_ip_idx + 1) % len(sess["active_ips"])
+                            ensure_ip_intel_async([sess["active_ips"][selected_ip_idx]])
+                            set_toast(f"Menampilkan detail IP #{selected_ip_idx + 1}: {sess['active_ips'][selected_ip_idx]}", 3.0)
+                            last_render = 0.0
+                    elif ch == "p":
+                        paused = not paused
+                        set_toast("Live feed DI-PAUSE (tekan [P] untuk lanjut)" if paused else "Live feed dilanjutkan", 3.0)
+                        last_render = 0.0
+                    elif ch == "d":
+                        show_dns = not show_dns
+                        set_toast(f"Query DNS (:53): {'TAMPIL' if show_dns else 'DISEMBUNYIKAN'}", 3.0)
+                        last_render = 0.0
+                    elif ch == "r":
+                        if sess["active_ips"]:
+                            cur_ip = sess["active_ips"][selected_ip_idx % len(sess["active_ips"])]
+                            ensure_ip_intel_async([cur_ip], force_refresh=True)
+                            set_toast(f"Memperbarui data IP intel untuk {cur_ip}...", 3.0)
+                            last_render = 0.0
+            else:
+                time.sleep(0.15)
+    finally:
+        leave_tui()
+        if acc_f:
+            acc_f.close()
+        if err_f:
+            err_f.close()
+
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="site-control-ctl", description="PanelXray Site Control (Monitor & Manual Site Blocker)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1432,6 +2822,29 @@ def build_parser():
     sp_live.add_argument("--initial", type=int, default=15, help="Tampilkan N kunjungan terakhir saat mulai")
     sp_live.add_argument("--dedup-seconds", type=float, default=2.0, help="Redam duplikasi request identik dalam N detik")
     sp_live.set_defaults(func=cmd_live)
+
+    sp_ip = sub.add_parser("ip-info", help="Lihat detail IP ala Scamalytics (ISP, ASN, Lokasi, Proxy/VPN, Risk Score)")
+    sp_ip.add_argument("ip", help="Alamat IP yang ingin diperiksa")
+    sp_ip.add_argument("--refresh", action="store_true", help="Paksa ambil data terbaru (abaikan cache)")
+    sp_ip.add_argument("--json", action="store_true")
+    sp_ip.set_defaults(func=cmd_ip_info)
+
+    sp_ci = sub.add_parser("client-info", help="Snapshot lengkap client: durasi sesi, kuota, detail IP, top situs")
+    sp_ci.add_argument("user", help="Username akun Xray")
+    sp_ci.add_argument("--show-dns", action="store_true")
+    sp_ci.add_argument("--refresh", action="store_true")
+    sp_ci.add_argument("--no-ip-lookup", action="store_true")
+    sp_ci.add_argument("--json", action="store_true")
+    sp_ci.set_defaults(func=cmd_client_info)
+
+    sp_watch = sub.add_parser("watch", help="Buka Live Client Inspector TUI interaktif (detail IP, durasi, kuota, blokir cepat)")
+    sp_watch.add_argument("user", help="Username akun Xray yang ingin dipantau")
+    sp_watch.add_argument("--show-dns", action="store_true")
+    sp_watch.add_argument("--render-once", action="store_true", help=argparse.SUPPRESS)
+    sp_watch.add_argument("--no-ip-lookup", action="store_true", help=argparse.SUPPRESS)
+    sp_watch.add_argument("--cols", type=int, default=0, help=argparse.SUPPRESS)
+    sp_watch.add_argument("--rows", type=int, default=0, help=argparse.SUPPRESS)
+    sp_watch.set_defaults(func=cmd_watch)
 
     return p
 
