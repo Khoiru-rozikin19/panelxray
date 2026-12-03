@@ -2348,6 +2348,71 @@ def _toggle_user_suspend(acct: dict) -> str:
     return f"Gagal menjalankan {cmd_name}: {(proc.stderr or proc.stdout).strip()}"
 
 
+VPN_TCP_PORTS = frozenset({"443", "80", "8443", "2053", "2083", "2087", "2096", "8080", "8880"})
+
+
+def parse_ss_established_peer_ips(ss_output: str) -> set:
+    """Parse `ss -tnH state established` output and return peer IPs connected to VPN proxy ports (excluding SSH port 22)."""
+    peers = set()
+    for line in (ss_output or "").splitlines():
+        parts = line.split()
+        # ss -tnH state established -> Recv-Q Send-Q Local_Address:Port Peer_Address:Port
+        if len(parts) < 4:
+            continue
+        local_tok = parts[2]
+        peer_tok = parts[3]
+        _, _, local_port = strip_host_port(local_tok)
+        if local_port not in VPN_TCP_PORTS:
+            continue
+        _, peer_ip, _ = strip_host_port(peer_tok)
+        if peer_ip.startswith("::ffff:"):
+            peer_ip = peer_ip[7:]
+        if peer_ip and peer_ip not in ("127.0.0.1", "::1"):
+            peers.add(peer_ip)
+    return peers
+
+
+def get_established_peer_ips():
+    """Return set of peer IPs holding ESTABLISHED TCP sockets to VPS VPN ports, or None if `ss` unavailable."""
+    ss_bin = shutil.which("ss")
+    if not ss_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [ss_bin, "-tnH", "state", "established"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+        if proc.returncode != 0:
+            return None
+        return parse_ss_established_peer_ips(proc.stdout)
+    except Exception:
+        return None
+
+
+def compute_live_status(ago: float, has_open_socket: bool, is_direct_socket_client: bool) -> str:
+    """
+    Determine ONLINE / IDLE / OFFLINE status:
+    - Direct VPS clients (observed in `ss` on VPN ports): if 0 open sockets and >6s idle -> fast OFFLINE (~6s)!
+    - Clients behind Cloudflare/CDN (never seen directly in `ss`): fallback safely to 30s ONLINE / 120s IDLE.
+    """
+    if has_open_socket:
+        if ago <= 30.0:
+            return "ONLINE"
+        if ago <= 120.0:
+            return "IDLE"
+        return "OFFLINE"
+    if is_direct_socket_client:
+        return "ONLINE" if ago <= 6.0 else "OFFLINE"
+    if ago <= 30.0:
+        return "ONLINE"
+    if ago <= 120.0:
+        return "IDLE"
+    return "OFFLINE"
+
+
 def render_watch_frame(
     acct: dict,
     sess: dict,
@@ -2366,6 +2431,8 @@ def render_watch_frame(
     toast_msg: str,
     term_cols: int,
     term_rows: int,
+    est_ips=None,
+    ever_direct_ips=None,
 ) -> list:
     w = max(66, min(124, term_cols))
     inner = w - 2
@@ -2506,9 +2573,12 @@ def render_watch_frame(
                 is_sel = (selected_ip_idx == slot_num)
                 st_rec = ip_stats_map.get(ip_addr) or {}
                 ip_ago = max(0.0, now_wall - st_rec.get("last_epoch", 0)) if st_rec.get("last_epoch") else None
-                if ip_ago is not None and ip_ago <= 30.0:
+                ip_has_sock = bool(est_ips is not None and ip_addr in est_ips)
+                ip_is_direct = bool(ever_direct_ips is not None and ip_addr in ever_direct_ips)
+                ip_st = compute_live_status(ip_ago, ip_has_sock, ip_is_direct) if ip_ago is not None else "OFFLINE"
+                if ip_st == "ONLINE":
                     st_dot = col(C_GREEN, "● ONLINE ")
-                elif ip_ago is not None and ip_ago <= 120.0:
+                elif ip_st == "IDLE":
                     st_dot = col(C_YELLOW, "◐ IDLE   ")
                 else:
                     st_dot = col(C_DIM, "○ OFFLINE")
@@ -2963,12 +3033,12 @@ def cmd_watch(args):
             enter_tui()
 
     def mark_user_activity(ev_epoch: float, ev_time: str, ev_timestamp: str):
-        """Record real activity; if previous state was OFFLINE (>2 min idle), archive old session into today_prior_seconds and start a fresh session."""
+        """Record real activity; if previous state was OFFLINE, archive old session into today_prior_seconds and start fresh."""
         prev_last = sess["last_seen_epoch"]
         if sess["session_start_epoch"] is None:
             sess["session_start_epoch"] = ev_epoch
             sess["session_start_str"] = ev_time
-        elif prev_last is not None and (ev_epoch - prev_last) > 120.0:
+        elif prev_last is not None and (sess["online_status"] == "OFFLINE" or (ev_epoch - prev_last) > 120.0):
             prev_dur = max(0, int(prev_last - sess["session_start_epoch"]))
             sess["today_prior_seconds"] = sess.get("today_prior_seconds", 0) + prev_dur
             sess["session_start_epoch"] = ev_epoch
@@ -3039,6 +3109,12 @@ def cmd_watch(args):
     last_stat_poll = 0.0
     dirty = True
     u_lc = username.lower()
+    est_ips = get_established_peer_ips()
+    ever_direct_ips = set()
+    if est_ips:
+        for ip_init in (sess.get("all_ips") or sess.get("active_ips") or []):
+            if ip_init in est_ips:
+                ever_direct_ips.add(ip_init)
 
     try:
         while not stop_flag:
@@ -3107,15 +3183,25 @@ def cmd_watch(args):
                     now_dt_live = datetime.datetime.now()
                     mark_user_activity(now_wall, now_dt_live.strftime("%H:%M:%S"), now_dt_live.strftime("%Y/%m/%d %H:%M:%S"))
 
+                # Fast read-only TCP socket check via `ss` (direct VPS clients flip OFFLINE in ~6s on disconnect!)
+                est_ips = get_established_peer_ips()
+                ip_stats_live = sess.get("ip_stats") or {}
+                all_ips_live = sess.get("all_ips") or sess.get("active_ips") or []
+                if est_ips is not None:
+                    for ip_c in all_ips_live:
+                        if ip_c in est_ips:
+                            ever_direct_ips.add(ip_c)
+
                 if sess["last_seen_epoch"] is not None:
                     ago = max(0.0, now_wall - sess["last_seen_epoch"])
                     sess["last_seen_ago_seconds"] = int(ago)
-                    if ago <= 30.0:
-                        sess["online_status"] = "ONLINE"
-                    elif ago <= 120.0:
-                        sess["online_status"] = "IDLE"
-                    else:
-                        sess["online_status"] = "OFFLINE"
+                    recent_user_ips = [
+                        ip_c for ip_c in all_ips_live
+                        if (now_wall - (ip_stats_live.get(ip_c) or {}).get("last_epoch", 0)) <= 180.0
+                    ] or all_ips_live[:3]
+                    any_open_sock = bool(est_ips is not None and any(ip_c in est_ips for ip_c in recent_user_ips))
+                    user_is_direct = any(ip_c in ever_direct_ips for ip_c in recent_user_ips)
+                    sess["online_status"] = compute_live_status(ago, any_open_sock, user_is_direct)
 
                     if sess["session_start_epoch"] is not None:
                         if sess["online_status"] == "ONLINE":
@@ -3125,12 +3211,15 @@ def cmd_watch(args):
                         sess["connected_seconds"] = cur_dur
                         sess["today_active_seconds"] = sess.get("today_prior_seconds", 0) + cur_dur
 
-                # Refresh live active_ips count (IPs seen within last 2 min)
-                ip_stats_live = sess.get("ip_stats") or {}
-                all_ips_live = sess.get("all_ips") or sess.get("active_ips") or []
-                live_now_ips = [ip for ip in all_ips_live if (now_wall - (ip_stats_live.get(ip) or {}).get("last_epoch", 0)) <= 120.0]
-                if live_now_ips:
-                    sess["active_ips"] = live_now_ips
+                # Refresh live active_ips list (respecting fast socket disconnect!)
+                live_now_ips = []
+                for ip_c in all_ips_live:
+                    ip_ago_c = max(0.0, now_wall - (ip_stats_live.get(ip_c) or {}).get("last_epoch", 0))
+                    ip_sock_c = bool(est_ips is not None and ip_c in est_ips)
+                    ip_dir_c = ip_c in ever_direct_ips
+                    if compute_live_status(ip_ago_c, ip_sock_c, ip_dir_c) != "OFFLINE":
+                        live_now_ips.append(ip_c)
+                sess["active_ips"] = live_now_ips
 
                 pulse_val = int((dl_bps + ul_bps) / 1024.0) + (tick_hits * 4)
                 spark_hist.append(pulse_val)
@@ -3166,6 +3255,8 @@ def cmd_watch(args):
                     toast_msg=toast_msg,
                     term_cols=tsize.columns,
                     term_rows=tsize.lines,
+                    est_ips=est_ips,
+                    ever_direct_ips=ever_direct_ips,
                 )
                 flush_diff_frame(new_lines, tsize.columns, tsize.lines)
 
