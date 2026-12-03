@@ -2059,7 +2059,9 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
             "today_prior_seconds": 0,
             "today_active_seconds": 0,
             "active_ips": [],
+            "all_ips": [],
             "ip_stats": {},
+            "per_ip_top": {},
             "top_sites": [],
             "recent_events": [],
             "total_hits": 0,
@@ -2125,31 +2127,49 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
         else:
             today_active = today_prior_seconds + max(1.0, cur_end - cur_start)
 
-    # Active IPs (within current session or last 30 min) and all IP stats
+    # Per-IP stats, per-IP top sites, and active IP lists
     ip_stats = {}
+    per_ip_counts = collections.defaultdict(collections.Counter)
+    per_ip_blocked_hosts = collections.defaultdict(dict)
+
     for ev in events:
         ip = ev["client_ip"]
+        is_blk = (ev["status"] == "BLOCKED")
         rec = ip_stats.get(ip)
         if not rec:
             ip_stats[ip] = {
                 "ip": ip,
                 "hits": 1,
+                "blocked_hits": 1 if is_blk else 0,
                 "first_seen": ev["timestamp"],
                 "last_seen": ev["timestamp"],
                 "last_epoch": ev["epoch"],
             }
         else:
             rec["hits"] += 1
+            if is_blk:
+                rec["blocked_hits"] += 1
             rec["last_seen"] = ev["timestamp"]
             rec["last_epoch"] = ev["epoch"]
+        per_ip_counts[ip][ev["host"]] += 1
+        if is_blk:
+            per_ip_blocked_hosts[ip][ev["host"]] = True
 
+    all_ips_ordered = [k for k, _ in sorted(ip_stats.items(), key=lambda kv: -kv[1]["last_epoch"])]
+    # Currently active IPs (seen within last 2 min or current session)
+    live_ips = [ip for ip in all_ips_ordered if (now_ts - ip_stats[ip]["last_epoch"]) <= OFFLINE_TIMEOUT]
     session_ips = []
     for ev in reversed(events[session_start_idx:]):
         if ev["client_ip"] not in session_ips:
             session_ips.append(ev["client_ip"])
-    # Fallback include most recent IPs if session had only 1
-    all_ips_ordered = [k for k, _ in sorted(ip_stats.items(), key=lambda kv: -kv[1]["last_epoch"])]
-    active_ips = session_ips if session_ips else all_ips_ordered[:5]
+    active_ips = live_ips if live_ips else (session_ips if session_ips else all_ips_ordered[:5])
+
+    per_ip_top = {}
+    for ip, cnt in per_ip_counts.items():
+        per_ip_top[ip] = [
+            {"host": h, "hits": c, "blocked": bool(per_ip_blocked_hosts[ip].get(h, False))}
+            for h, c in cnt.most_common(15)
+        ]
 
     # Top sites & blocked count
     site_counts = collections.Counter()
@@ -2189,8 +2209,9 @@ def analyze_user_sessions(username: str, tracker: SniffDomainTracker, max_lines:
         "active_ips": active_ips,
         "all_ips": all_ips_ordered,
         "ip_stats": ip_stats,
+        "per_ip_top": per_ip_top,
         "top_sites": top_sites,
-        "recent_events": recent[-60:],
+        "recent_events": recent[-120:],
         "total_hits": len(events),
         "blocked_hits": blocked_hits,
     }
@@ -2395,28 +2416,37 @@ def render_watch_frame(
     # ── Ringkasan Koneksi & Kuota (Aligned Grid) ──
     proto_lbl = "/".join(s.upper() for s in acct["services"])
     acct_st = col(C_BOLD + C_RED, "SUSPENDED") if acct["suspended"] else col(C_GREEN, "ACTIVE")
-    ip_cnt = len(sess["active_ips"])
+    monitored_ips = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+    active_cnt = len(sess.get("active_ips") or [])
     ip_lim = acct["ip_limit"]
     ip_lim_s = str(ip_lim) if ip_lim > 0 else "∞"
-    ip_cnt_col = C_YELLOW if (ip_cnt > 1 or (ip_lim > 0 and ip_cnt > ip_lim)) else C_WHITE
+    ip_cnt_col = C_YELLOW if (ip_lim > 0 and active_cnt > ip_lim) else (C_ACCENT if active_cnt > 1 else C_WHITE)
 
-    c1_w = max(27, int(inner * 0.36))
-    c2_w = max(28, int(inner * 0.36))
+    # Determine selected IP filter: slot 0 = SEMUA IP, slot 1..N = monitored_ips[slot - 1]
+    filter_ip = None
+    if selected_ip_idx > 0 and monitored_ips:
+        if selected_ip_idx <= len(monitored_ips):
+            filter_ip = monitored_ips[selected_ip_idx - 1]
+        else:
+            selected_ip_idx = 0
+
+    c1_w = max(25, int(inner * 0.34))
+    c2_w = max(26, int(inner * 0.33))
 
     user_cell = kv("User", f"{col(C_BOLD + C_YELLOW, '@' + acct['username'])} {col(C_CYAN, '(' + proto_lbl + ')')}", 7)
     acct_cell = kv("Akun", f"{acct_st} {col(C_DIM, '(' + acct['expiry'] + ')')}", 7)
-    ip_cell = kv("IP Aktif", col(C_BOLD + ip_cnt_col, f"{ip_cnt}/{ip_lim_s}"), 9)
+    ip_cell = kv("IP Aktif", col(C_BOLD + ip_cnt_col, f"{active_cnt}/{ip_lim_s}"), 8)
 
     dur_txt = fmt_duration(sess["connected_seconds"])
     today_txt = fmt_duration(sess["today_active_seconds"])
     ago_txt = fmt_ago(sess["last_seen_ago_seconds"])
     dur_cell = kv("Durasi", f"{col(C_BOLD + C_GREEN, dur_txt)} {col(C_DIM, '(' + sess['session_start_str'][:5] + ')')}", 7)
     ago_cell = kv("Aktif", col(C_WHITE, ago_txt), 7)
-    day_cell = kv("Hari Ini", col(C_ACCENT, today_txt), 9)
+    day_cell = kv("Hari Ini", col(C_ACCENT, today_txt), 8)
 
     spd_cell = kv("Speed", f"{col(C_GREEN, '▼' + fmt_speed(dl_bps))} {col(C_CYAN, '▲' + fmt_speed(ul_bps))}", 7)
     ses_cell = kv("Sesi", col(C_WHITE, f"▼{fmt_bytes(sess_dl_bytes)} ▲{fmt_bytes(sess_ul_bytes)}"), 7)
-    pls_cell = kv("Pulse", make_sparkline(spark_hist), 9)
+    pls_cell = kv("Pulse", make_sparkline(spark_hist), 8)
 
     qlim = acct["quota_limit_bytes"]
     qused = acct["quota_used_bytes"]
@@ -2428,7 +2458,14 @@ def render_watch_frame(
     else:
         q_disp = f"{col(C_WHITE, fmt_bytes(qused))} / Unlimited"
     q_cell = kv("Kuota", q_disp, 7)
-    hit_cell = kv("Request", f"{col(C_WHITE, str(sess['total_hits']))} ({col(C_RED if sess['blocked_hits'] else C_DIM, str(sess['blocked_hits']) + ' blk')})", 9)
+
+    if filter_ip and filter_ip in (sess.get("ip_stats") or {}):
+        fst = sess["ip_stats"][filter_ip]
+        f_hits = fst.get("hits", 0)
+        f_blks = fst.get("blocked_hits", 0)
+        hit_cell = kv("Req IP", f"{col(C_WHITE, str(f_hits))} ({col(C_RED if f_blks else C_DIM, str(f_blks) + ' blk')})", 8)
+    else:
+        hit_cell = kv("Request", f"{col(C_WHITE, str(sess['total_hits']))} ({col(C_RED if sess['blocked_hits'] else C_DIM, str(sess['blocked_hits']) + ' blk')})", 8)
 
     if w >= 92:
         lines.append(box_row("  " + pad_vis(user_cell, c1_w) + pad_vis(acct_cell, c2_w) + ip_cell))
@@ -2441,11 +2478,70 @@ def render_watch_frame(
         lines.append(box_row("  " + pad_vis(spd_cell, inner // 2) + ses_cell))
         lines.append(box_row("  " + q_cell))
 
+    # ── Multi-IP Selector List (shown for accounts with ip_limit > 1 / unlimited, or whenever >1 IP detected) ──
+    show_ip_list = (ip_lim != 1) or (len(monitored_ips) > 1)
+    if show_ip_list:
+        lim_lbl = f"LIMIT: {ip_lim_s}"
+        ip_list_hint = "[0] Semua · [1-9]/[I] Pilih IP"
+        lines.append(box_sep(col(C_BOLD + C_WHITE, f"DAFTAR IP CLIENT ({lim_lbl})"), col(C_DIM, ip_list_hint)))
+
+        all_mark = col(C_BOLD + C_YELLOW, "▸") if selected_ip_idx == 0 else " "
+        all_lbl = col(C_BOLD + C_YELLOW, f"[0] SEMUA IP") if selected_ip_idx == 0 else col(C_DIM, "[0] SEMUA IP")
+        lines.append(box_row(f"  {all_mark} {all_lbl} {col(C_DIM, f'({len(monitored_ips)} terdeteksi · {active_cnt} aktif)')}"))
+
+        if not monitored_ips:
+            lines.append(box_row(f"    {col(C_DIM, 'Belum ada IP client terdeteksi di log.')}"))
+        else:
+            now_wall = time.time()
+            # Show up to 4 IPs cleanly (windowed around selected slot if > 4)
+            max_show_ips = 4 if term_rows < 32 else 5
+            start_i = 0
+            if len(monitored_ips) > max_show_ips and selected_ip_idx > max_show_ips:
+                start_i = min(len(monitored_ips) - max_show_ips, selected_ip_idx - max_show_ips)
+            ip_stats_map = sess.get("ip_stats") or {}
+
+            for idx_zero in range(start_i, min(len(monitored_ips), start_i + max_show_ips)):
+                slot_num = idx_zero + 1
+                ip_addr = monitored_ips[idx_zero]
+                is_sel = (selected_ip_idx == slot_num)
+                st_rec = ip_stats_map.get(ip_addr) or {}
+                ip_ago = max(0.0, now_wall - st_rec.get("last_epoch", 0)) if st_rec.get("last_epoch") else None
+                if ip_ago is not None and ip_ago <= 30.0:
+                    st_dot = col(C_GREEN, "● ONLINE ")
+                elif ip_ago is not None and ip_ago <= 120.0:
+                    st_dot = col(C_YELLOW, "◐ IDLE   ")
+                else:
+                    st_dot = col(C_DIM, "○ OFFLINE")
+                ago_s = fmt_ago(ip_ago) if ip_ago is not None else "-"
+                hits_n = st_rec.get("hits", 0)
+                intel_item = ip_cache_map.get(ip_addr)
+                if intel_item and intel_item.get("source") not in (None, "loading", "none"):
+                    isp_short = clip(intel_item.get("isp", "-"), 24)
+                    city_short = intel_item.get("city", "-")
+                    meta_s = f"{isp_short} ({city_short})" if city_short and city_short != "-" else isp_short
+                else:
+                    meta_s = "memuat ISP..."
+
+                mark = col(C_BOLD + C_YELLOW, "▸") if is_sel else " "
+                num_s = col(C_BOLD + C_YELLOW, f"[{slot_num}]") if is_sel else col(C_DIM, f"[{slot_num}]")
+                ip_s = col(C_BOLD + C_WHITE, f"{ip_addr:<15}") if is_sel else col(C_IP, f"{ip_addr:<15}")
+                row_ip = (
+                    f"  {mark} {num_s} {ip_s}  {st_dot} {col(C_DIM, f'{ago_s:<10}')} "
+                    f"{col(C_BORDER, '│')} {col(C_WHITE, f'{hits_n:>4} hit')} {col(C_DIM, '· ' + meta_s)}"
+                )
+                lines.append(box_row(row_ip))
+
     # ── Scamalytics-Style IP Intelligence Card ──
-    ips = sess["active_ips"]
-    cur_ip = ips[selected_ip_idx % len(ips)] if ips else "-"
-    ip_tag = f"IP {(selected_ip_idx % len(ips)) + 1}/{len(ips)} · [I] Ganti" if len(ips) > 1 else ("IP 1/1" if ips else "Menunggu IP")
-    lines.append(box_sep(col(C_BOLD + C_WHITE, "PROFIL IP CLIENT (SCAMALYTICS-STYLE)"), col(C_DIM, ip_tag)))
+    cur_ip = filter_ip if filter_ip else (monitored_ips[0] if monitored_ips else "-")
+    if filter_ip:
+        ip_tag = col(C_BOLD + C_YELLOW, f"FILTER AKTIF: IP #{selected_ip_idx}")
+    elif len(monitored_ips) > 1:
+        ip_tag = col(C_DIM, f"IP Utama (1/{len(monitored_ips)}) · [1-9]/[I] Pilih")
+    elif monitored_ips:
+        ip_tag = col(C_DIM, "IP 1/1")
+    else:
+        ip_tag = col(C_DIM, "Menunggu IP")
+    lines.append(box_sep(col(C_BOLD + C_WHITE, "PROFIL IP CLIENT (SCAMALYTICS-STYLE)"), ip_tag))
 
     if cur_ip == "-":
         lines.append(box_row(f"  {col(C_DIM, 'Menunggu koneksi pertama dari client @' + acct['username'] + '...')}"))
@@ -2483,15 +2579,18 @@ def render_watch_frame(
             if intel.get("reverse") and intel["reverse"] != "-":
                 lines.append(box_row("  " + kv("Hostname", col(C_DIM, clip(intel["reverse"], inner - 18)), 11)))
 
-    # ── Top Sites & Active Blocks ──
-    visible_top = [ts for ts in sess["top_sites"] if not (hide_ads and is_ad_noise_host(ts["host"]))]
+    # ── Top Sites & Active Blocks (filtered by selected IP when filter_ip is active!) ──
+    base_top = (sess.get("per_ip_top") or {}).get(filter_ip, []) if filter_ip else sess["top_sites"]
+    visible_top = [ts for ts in base_top if not (hide_ads and is_ad_noise_host(ts["host"]))]
+    top_title = f"TOP 5 SITUS (IP #{selected_ip_idx})" if filter_ip else "TOP 5 SITUS DIKUNJUNGI"
+
     if w >= 88:
         left_w = (inner - 1) // 2
         right_w = inner - 1 - left_w
-        lines.append(box_sep(col(C_BOLD + C_WHITE, "TOP 5 SITUS DIKUNJUNGI"), col(C_BOLD + C_WHITE, f"BLOKIR MANUAL ({len(blocks)})")))
+        lines.append(box_sep(col(C_BOLD + C_WHITE, top_title), col(C_BOLD + C_WHITE, f"BLOKIR MANUAL ({len(blocks)})")))
         top5 = visible_top[:5]
         blk5 = blocks[:5]
-        panel_rows = max(2, min(5, max(len(top5), len(blk5), 1)))
+        panel_rows = max(2, min(4 if show_ip_list else 5, max(len(top5), len(blk5), 1)))
         for i in range(panel_rows):
             if i < len(top5):
                 ts = top5[i]
@@ -2529,12 +2628,17 @@ def render_watch_frame(
                 t_hits = f"(×{ts['hits']})"
                 lines.append(box_row(f"  {col(C_DIM, f'{i}.')} {col(hc, h_txt)} {col(C_DIM, t_hits)}"))
 
-    # ── Live Traffic Feed (Calm Grouped Rows) ──
+    # ── Live Traffic Feed (Calm Grouped Rows, filtered by selected IP!) ──
     dns_tag = col(C_ACCENT, "DNS:ON") if show_dns else col(C_DIM, "DNS:OFF")
     ads_tag = col(C_YELLOW, "IKLAN:SEMBUNYI") if hide_ads else col(C_DIM, "IKLAN:TAMPIL")
-    lines.append(box_sep(col(C_BOLD + C_WHITE, "AKTIVITAS SITUS TERBARU"), f"{ads_tag} {col(C_BORDER, '·')} {dns_tag}"))
+    feed_title = f"AKTIVITAS SITUS (IP #{selected_ip_idx} · {filter_ip})" if filter_ip else "AKTIVITAS SITUS TERBARU"
+    lines.append(box_sep(col(C_BOLD + C_WHITE, feed_title), f"{ads_tag} {col(C_BORDER, '·')} {dns_tag}"))
 
-    filtered_feed = [ev for ev in feed_events if not (hide_ads and is_ad_noise_host(ev["host"]))]
+    filtered_feed = [
+        ev for ev in feed_events
+        if (not filter_ip or ev["client_ip"] == filter_ip)
+        and not (hide_ads and is_ad_noise_host(ev["host"]))
+    ]
 
     extra_rows = 2 + (1 if toast_msg else 0)
     feed_rows = max(4, term_rows - len(lines) - extra_rows)
@@ -2581,7 +2685,7 @@ def render_watch_frame(
     if toast_msg:
         lines.append(box_row(f"  {col(C_BOLD + C_YELLOW, '» ' + clip(toast_msg, inner - 5))}"))
 
-    hotkeys = "[B]Blokir [U]Buka [S]PauseNet [I]IP [A]Iklan [D]DNS [P]Pause [Q]Keluar"
+    hotkeys = "[0/1-9/I]PilihIP [B]Blokir [U]Buka [S]PauseNet [A]Iklan [D]DNS [P]Pause [Q]Keluar"
     lines.append(box_bot(col(C_WHITE, clip(hotkeys, inner - 4))))
     return lines
 
@@ -2645,14 +2749,15 @@ def cmd_watch(args):
         push_feed_event(initial_feed, ev)
 
     if args.render_once:
-        for ip in sess["active_ips"][:2]:
+        mon_ips = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+        for ip in mon_ips[:5]:
             ip_cache_map[ip] = lookup_ip_intel(ip, offline_only=args.no_ip_lookup)
         tsize = shutil.get_terminal_size((108, 32))
         lines = render_watch_frame(
             acct=acct,
             sess=sess,
             ip_cache_map=ip_cache_map,
-            selected_ip_idx=0,
+            selected_ip_idx=max(0, int(getattr(args, "select_ip", 0) or 0)),
             feed_events=list(initial_feed),
             blocks=blocks,
             dl_bps=0.0,
@@ -2670,7 +2775,7 @@ def cmd_watch(args):
         print("\n".join(lines))
         return 0
 
-    ensure_ip_intel_async(sess["active_ips"])
+    ensure_ip_intel_async((sess.get("all_ips") or sess.get("active_ips") or [])[:9])
 
     feed_events = initial_feed
     selected_ip_idx = 0
@@ -2774,7 +2879,11 @@ def cmd_watch(args):
             print(col(C_BOLD + C_WHITE, f"  BLOKIR SITUS CEPAT (Monitor @{username})"))
             print(col(C_CYAN, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
             recent_unique = []
+            mon_ips_now = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+            cur_filter_ip = mon_ips_now[selected_ip_idx - 1] if (0 < selected_ip_idx <= len(mon_ips_now)) else None
             for ev in feed_events:
+                if cur_filter_ip and ev["client_ip"] != cur_filter_ip:
+                    continue
                 if hide_ads and is_ad_noise_host(ev["host"]):
                     continue
                 if ev["host"] not in recent_unique:
@@ -2872,23 +2981,52 @@ def cmd_watch(args):
         nonlocal tick_hits, dirty
         enrich_event_with_sniff(ev, tracker)
         sess["total_hits"] += 1
-        if ev["status"] == "BLOCKED":
+        is_blk = (ev["status"] == "BLOCKED")
+        if is_blk:
             sess["blocked_hits"] += 1
         mark_user_activity(ev["epoch"], ev["time"], ev["timestamp"])
-        if ev["client_ip"] not in sess["active_ips"]:
-            sess["active_ips"].insert(0, ev["client_ip"])
-            ensure_ip_intel_async([ev["client_ip"]])
-        found_top = False
-        for ts in sess["top_sites"]:
-            if ts["host"] == ev["host"]:
-                ts["hits"] += 1
-                if ev["status"] == "BLOCKED":
-                    ts["blocked"] = True
-                found_top = True
-                break
-        if not found_top:
-            sess["top_sites"].append({"host": ev["host"], "hits": 1, "blocked": ev["status"] == "BLOCKED"})
-        sess["top_sites"].sort(key=lambda x: -x["hits"])
+
+        cip = ev["client_ip"]
+        all_ips = sess.setdefault("all_ips", list(sess["active_ips"]))
+        if cip not in all_ips:
+            all_ips.insert(0, cip)
+            ensure_ip_intel_async([cip])
+        if cip not in sess["active_ips"]:
+            sess["active_ips"].insert(0, cip)
+
+        # Update per-IP stats
+        ip_stats = sess.setdefault("ip_stats", {})
+        rec = ip_stats.get(cip)
+        if not rec:
+            ip_stats[cip] = {
+                "ip": cip,
+                "hits": 1,
+                "blocked_hits": 1 if is_blk else 0,
+                "first_seen": ev["timestamp"],
+                "last_seen": ev["timestamp"],
+                "last_epoch": ev["epoch"],
+            }
+        else:
+            rec["hits"] += 1
+            if is_blk:
+                rec["blocked_hits"] = rec.get("blocked_hits", 0) + 1
+            rec["last_seen"] = ev["timestamp"]
+            rec["last_epoch"] = ev["epoch"]
+
+        # Update combined & per-IP top sites
+        for top_list in (sess["top_sites"], sess.setdefault("per_ip_top", {}).setdefault(cip, [])):
+            found_top = False
+            for ts in top_list:
+                if ts["host"] == ev["host"]:
+                    ts["hits"] += 1
+                    if is_blk:
+                        ts["blocked"] = True
+                    found_top = True
+                    break
+            if not found_top:
+                top_list.append({"host": ev["host"], "hits": 1, "blocked": is_blk})
+            top_list.sort(key=lambda x: -x["hits"])
+
         tick_hits += 1
 
         if paused:
@@ -2987,6 +3125,13 @@ def cmd_watch(args):
                         sess["connected_seconds"] = cur_dur
                         sess["today_active_seconds"] = sess.get("today_prior_seconds", 0) + cur_dur
 
+                # Refresh live active_ips count (IPs seen within last 2 min)
+                ip_stats_live = sess.get("ip_stats") or {}
+                all_ips_live = sess.get("all_ips") or sess.get("active_ips") or []
+                live_now_ips = [ip for ip in all_ips_live if (now_wall - (ip_stats_live.get(ip) or {}).get("last_epoch", 0)) <= 120.0]
+                if live_now_ips:
+                    sess["active_ips"] = live_now_ips
+
                 pulse_val = int((dl_bps + ul_bps) / 1024.0) + (tick_hits * 4)
                 spark_hist.append(pulse_val)
                 tick_hits = 0
@@ -3042,11 +3187,47 @@ def cmd_watch(args):
                         handle_toggle_suspend()
                         last_render = 0.0
                         dirty = True
-                    elif ch == "i":
-                        if sess["active_ips"]:
-                            selected_ip_idx = (selected_ip_idx + 1) % len(sess["active_ips"])
-                            ensure_ip_intel_async([sess["active_ips"][selected_ip_idx]])
-                            set_toast(f"Menampilkan detail IP #{selected_ip_idx + 1}: {sess['active_ips'][selected_ip_idx]}", 3.0)
+                    elif ch in ("i", "\t", "]"):
+                        mon_ips = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+                        if mon_ips:
+                            selected_ip_idx = (selected_ip_idx + 1) % (len(mon_ips) + 1)
+                            if selected_ip_idx == 0:
+                                set_toast(f"Monitor: SEMUA IP ({len(mon_ips)} perangkat)", 3.0)
+                            else:
+                                picked = mon_ips[selected_ip_idx - 1]
+                                ensure_ip_intel_async([picked])
+                                set_toast(f"Filter Monitor IP #{selected_ip_idx}: {picked}", 3.0)
+                            last_render = 0.0
+                            dirty = True
+                    elif ch == "[":
+                        mon_ips = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+                        if mon_ips:
+                            selected_ip_idx = (selected_ip_idx - 1) % (len(mon_ips) + 1)
+                            if selected_ip_idx == 0:
+                                set_toast(f"Monitor: SEMUA IP ({len(mon_ips)} perangkat)", 3.0)
+                            else:
+                                picked = mon_ips[selected_ip_idx - 1]
+                                ensure_ip_intel_async([picked])
+                                set_toast(f"Filter Monitor IP #{selected_ip_idx}: {picked}", 3.0)
+                            last_render = 0.0
+                            dirty = True
+                    elif ch == "0":
+                        selected_ip_idx = 0
+                        set_toast("Monitor: SEMUA IP (gabungan)", 3.0)
+                        last_render = 0.0
+                        dirty = True
+                    elif ch in "123456789":
+                        mon_ips = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+                        slot_req = int(ch)
+                        if slot_req <= len(mon_ips):
+                            selected_ip_idx = slot_req
+                            picked = mon_ips[slot_req - 1]
+                            ensure_ip_intel_async([picked])
+                            set_toast(f"Filter Monitor IP #{slot_req}: {picked}", 3.0)
+                            last_render = 0.0
+                            dirty = True
+                        else:
+                            set_toast(f"IP #{slot_req} tidak tersedia (terdeteksi {len(mon_ips)} IP)", 2.5)
                             last_render = 0.0
                             dirty = True
                     elif ch == "a":
@@ -3065,8 +3246,9 @@ def cmd_watch(args):
                         last_render = 0.0
                         dirty = True
                     elif ch == "r":
-                        if sess["active_ips"]:
-                            cur_ip = sess["active_ips"][selected_ip_idx % len(sess["active_ips"])]
+                        mon_ips = (sess.get("all_ips") or sess.get("active_ips") or [])[:9]
+                        if mon_ips:
+                            cur_ip = mon_ips[selected_ip_idx - 1] if (0 < selected_ip_idx <= len(mon_ips)) else mon_ips[0]
                             ensure_ip_intel_async([cur_ip], force_refresh=True)
                             set_toast(f"Memperbarui data IP intel untuk {cur_ip}...", 3.0)
                             last_render = 0.0
@@ -3159,6 +3341,7 @@ def build_parser():
     sp_watch.add_argument("--show-dns", action="store_true")
     sp_watch.add_argument("--render-once", action="store_true", help=argparse.SUPPRESS)
     sp_watch.add_argument("--no-ip-lookup", action="store_true", help=argparse.SUPPRESS)
+    sp_watch.add_argument("--select-ip", type=int, default=0, help=argparse.SUPPRESS)
     sp_watch.add_argument("--cols", type=int, default=0, help=argparse.SUPPRESS)
     sp_watch.add_argument("--rows", type=int, default=0, help=argparse.SUPPRESS)
     sp_watch.set_defaults(func=cmd_watch)
